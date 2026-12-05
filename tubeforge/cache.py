@@ -1,6 +1,7 @@
 """Content-addressed disk cache and daily usage accounting (Cloudflare neurons, OpenRouter spend)."""
 import hashlib
 import json
+import math
 import os
 import tempfile
 import threading
@@ -147,7 +148,13 @@ def _read_usage() -> dict:
                 f"Usage counters and their backup are corrupt; original quarantined at {quarantine}."
             ) from backup_exc
     if data.get("day") != _today():
-        data = {"day": _today(), "cloudflare_neurons": 0.0, "openrouter_usd": 0.0, "calls": {}}
+        daily_budget = data.get("daily_video_budget_usd", 10.0)
+        data = {"day": _today(), "cloudflare_neurons": 0.0, "openrouter_usd": 0.0,
+                "video_usd": 0.0, "video_usd_reserved": 0.0, "calls": {},
+                "daily_video_budget_usd": daily_budget}
+    data.setdefault("video_usd", 0.0)
+    data.setdefault("video_usd_reserved", 0.0)
+    data.setdefault("daily_video_budget_usd", 10.0)
     return data
 
 
@@ -166,6 +173,67 @@ def record_usage(provider: str, neurons: float = 0.0, usd: float = 0.0) -> None:
             data["openrouter_usd"] = data.get("openrouter_usd", 0.0) + usd
             data.setdefault("calls", {})
             data["calls"][provider] = data["calls"].get(provider, 0) + 1
+            _write_usage(data)
+
+
+def video_daily_budget() -> float:
+    return max(0.0, float(usage_today().get("daily_video_budget_usd", 10.0) or 0.0))
+
+
+def set_video_daily_budget(budget_usd: float) -> float:
+    try:
+        budget = float(budget_usd)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Daily video budget must be a number.") from exc
+    if not math.isfinite(budget) or not 0.0 <= budget <= 10000.0:
+        raise ValueError("Daily video budget must be between $0 and $10,000.")
+    with _usage_lock:
+        with _usage_file_lock():
+            data = _read_usage()
+            data["daily_video_budget_usd"] = budget
+            _write_usage(data)
+    return budget
+
+
+def reserve_video_budget(estimate_usd: float, daily_budget_usd: Optional[float] = None) -> bool:
+    """Atomically reserves a paid video estimate against this machine's UTC-day budget."""
+    try:
+        estimate = float(estimate_usd)
+        budget = None if daily_budget_usd is None else float(daily_budget_usd)
+    except (TypeError, ValueError):
+        return False
+    if estimate <= 0 or not math.isfinite(estimate) \
+            or budget is not None and (budget <= 0 or not math.isfinite(budget)):
+        return False
+    with _usage_lock:
+        with _usage_file_lock():
+            data = _read_usage()
+            if budget is None:
+                budget = float(data.get("daily_video_budget_usd", 10.0) or 0.0)
+            if budget <= 0 or not math.isfinite(budget):
+                return False
+            spent = max(0.0, float(data.get("video_usd", 0.0) or 0.0))
+            reserved = max(0.0, float(data.get("video_usd_reserved", 0.0) or 0.0))
+            if spent + reserved + estimate > budget:
+                return False
+            data["video_usd_reserved"] = reserved + estimate
+            _write_usage(data)
+            return True
+
+
+def settle_video_budget(estimate_usd: float, actual_usd: float) -> None:
+    """Releases a reservation and records actual video spend (or estimate after uncertain failures)."""
+    estimate = max(0.0, float(estimate_usd))
+    actual = max(0.0, float(actual_usd))
+    if not math.isfinite(estimate) or not math.isfinite(actual):
+        raise ValueError("Video budget amounts must be finite.")
+    with _usage_lock:
+        with _usage_file_lock():
+            data = _read_usage()
+            data["video_usd_reserved"] = max(
+                0.0, float(data.get("video_usd_reserved", 0.0) or 0.0) - estimate,
+            )
+            data["video_usd"] = max(0.0, float(data.get("video_usd", 0.0) or 0.0)) + actual
             _write_usage(data)
 
 

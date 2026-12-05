@@ -127,6 +127,35 @@ def detect_vulkan_tools() -> Dict[str, str]:
     return result
 
 
+def apply_ffmpeg_enhancement(video_in: Path, video_out: Path, ffmpeg_filter: str,
+                             should_cancel: Optional[Callable[[], bool]] = None) -> Dict[str, Any]:
+    """Apply a conservative FFmpeg enhancement filter and retain the source untouched."""
+    video_in, video_out = Path(video_in), Path(video_out)
+    if not video_in.is_file():
+        raise RenderError("Enhancement input video is missing.")
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return {"applied": False, "output": str(video_in),
+                "warnings": ["FFmpeg unavailable; enhancement was skipped."]}
+    if should_cancel and should_cancel():
+        raise Cancelled("Enhancement cancelled")
+    video_out.parent.mkdir(parents=True, exist_ok=True)
+    temporary = video_out.with_suffix(".part.mp4")
+    result = subprocess.run(
+        [ffmpeg, "-y", "-v", "error", "-i", str(video_in),
+         "-vf", ffmpeg_filter, "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264",
+         "-preset", "medium", "-crf", "18", "-c:a", "copy", "-movflags", "+faststart",
+         str(temporary)],
+        capture_output=True, text=True, timeout=3600, check=False,
+    )
+    if result.returncode or not temporary.is_file():
+        if temporary.exists():
+            temporary.unlink()
+        raise RenderError(result.stderr[-500:] or "FFmpeg enhancement failed.")
+    temporary.replace(video_out)
+    return {"applied": True, "output": str(video_out), "warnings": []}
+
+
 def vulkan_video_postprocess(video_in: Path, cache_dir: Path, fps: int, *,
                              upscale: bool = False, interpolation: str = "none",
                              should_cancel: Optional[Callable[[], bool]] = None) -> Tuple[Path, Dict[str, Any]]:
@@ -1567,6 +1596,8 @@ def _render_scene_base(spec: SceneRenderSpec, progress: Optional[Callable[[float
         cmd += ["-global_quality", str(spec.crf)]
     elif encoder.endswith("_amf"):
         cmd += ["-quality", "balanced", "-qp_i", str(spec.crf)]
+    elif encoder.endswith("_videotoolbox"):
+        cmd += ["-q:v", str(spec.crf)]
     else:
         cmd += ["-preset", spec.preset, "-crf", str(spec.crf)]
     cmd += ["-pix_fmt", "yuv420p", "-r", str(fps), "-movflags", "+faststart", str(tmp_out)]
@@ -1856,15 +1887,19 @@ def export_final(video_in: Path, audio_in: Optional[Path], out: Path, width: int
         if audio_in:
             cmd += ["-c:a", "libopus", "-b:a", "192k"]
     elif codec.endswith("_nvenc"):
-        cmd += ["-preset", "p4", "-cq", str(crf), "-b:v", "0"]
+        cmd += ["-c:v", codec, "-preset", "p4", "-cq", str(crf), "-b:v", "0"]
         if audio_in:
             cmd += ["-c:a", "aac", "-b:a", "256k"]
     elif codec.endswith("_qsv"):
-        cmd += ["-global_quality", str(crf)]
+        cmd += ["-c:v", codec, "-global_quality", str(crf)]
         if audio_in:
             cmd += ["-c:a", "aac", "-b:a", "256k"]
     elif codec.endswith("_amf"):
-        cmd += ["-quality", "balanced", "-qp_i", str(crf)]
+        cmd += ["-c:v", codec, "-quality", "balanced", "-qp_i", str(crf)]
+        if audio_in:
+            cmd += ["-c:a", "aac", "-b:a", "256k"]
+    elif codec.endswith("_videotoolbox"):
+        cmd += ["-c:v", codec, "-q:v", str(crf)]
         if audio_in:
             cmd += ["-c:a", "aac", "-b:a", "256k"]
     else:

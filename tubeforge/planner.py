@@ -4,12 +4,13 @@ music direction, ending, YouTube metadata and one beat per scene.
 Stage B (fast models, parallel batches spread across providers): full cinematic scene breakdowns.
 Also: Auto Cinematic Mode (AI picks settings), script import, prompt enhancement, single-scene regeneration."""
 import concurrent.futures as cf
+import hashlib
 import json
 import re
 import uuid
 from typing import Any, Callable, Dict, List, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from . import cinema, llm
 
@@ -28,26 +29,127 @@ def _s(v: Any) -> str:
 
 
 class Character(BaseModel):
+    id: str = ""
     name: str = ""
     role: str = ""
     look: str = Field("", description="consistent visual description: age, face, hair, clothing, palette")
     personality: str = ""
     voice: str = Field("", description="male/female/child/robotic + tone")
+    age_range: str = ""
+    face: str = ""
+    hair: str = ""
+    eye_colour: str = ""
+    body_proportions: str = ""
+    clothing: str = ""
+    accessories: str = ""
+    distinctive_features: str = ""
+    approved_video_references: List[str] = Field(default_factory=list)
 
-    @field_validator("*", mode="before")
+    @model_validator(mode="before")
+    @classmethod
+    def _stable_id(cls, values):
+        if isinstance(values, dict):
+            values = dict(values)
+            if not values.get("id"):
+                name = _s(values.get("name")).casefold()
+                values["id"] = hashlib.sha256(
+                    f"character:{name}".encode("utf-8")
+                ).hexdigest()[:16] if name else uuid.uuid4().hex[:16]
+        return values
+
+    @field_validator("name", "role", "look", "personality", "voice", "age_range", "face", "hair",
+                     "eye_colour", "body_proportions", "clothing", "accessories", "distinctive_features",
+                     mode="before")
     @classmethod
     def _str(cls, v):
         return _s(v)
+
+    def visual_description(self) -> str:
+        details = [
+            f"age {self.age_range}" if self.age_range else "",
+            self.face, f"{self.hair} hair" if self.hair else "",
+            f"{self.eye_colour} eyes" if self.eye_colour else "",
+            self.body_proportions, f"clothing: {self.clothing}" if self.clothing else "",
+            f"accessories: {self.accessories}" if self.accessories else "",
+            self.distinctive_features,
+        ]
+        return "; ".join(value for value in [self.look, *details] if value)
 
 
 class Environment(BaseModel):
+    id: str = ""
     name: str = ""
     look: str = ""
+    architecture: str = ""
+    layout: str = ""
+    palette: str = ""
+    weather: str = ""
+    time_of_day: str = ""
+    lighting: str = ""
+    background_elements: List[str] = Field(default_factory=list)
+    props: List[str] = Field(default_factory=list)
+    reference_images: List[str] = Field(default_factory=list)
+    approved_scene_references: List[str] = Field(default_factory=list)
 
-    @field_validator("*", mode="before")
+    @model_validator(mode="before")
+    @classmethod
+    def _stable_id(cls, values):
+        if isinstance(values, dict):
+            values = dict(values)
+            if not values.get("id"):
+                name = _s(values.get("name")).casefold()
+                values["id"] = hashlib.sha256(
+                    f"environment:{name}".encode("utf-8")
+                ).hexdigest()[:16] if name else uuid.uuid4().hex[:16]
+        return values
+
+    @field_validator("name", "look", "architecture", "layout", "palette", "weather", "time_of_day", "lighting",
+                     mode="before")
     @classmethod
     def _str(cls, v):
         return _s(v)
+
+    def visual_description(self) -> str:
+        details = [
+            f"architecture: {self.architecture}" if self.architecture else "",
+            f"layout: {self.layout}" if self.layout else "",
+            f"palette: {self.palette}" if self.palette else "",
+            f"weather: {self.weather}" if self.weather else "",
+            f"time: {self.time_of_day}" if self.time_of_day else "",
+            f"lighting: {self.lighting}" if self.lighting else "",
+            f"background: {', '.join(self.background_elements)}" if self.background_elements else "",
+            f"props: {', '.join(self.props)}" if self.props else "",
+        ]
+        return "; ".join(value for value in [self.look, *details] if value)
+
+
+class StoryObject(BaseModel):
+    id: str = ""
+    name: str = ""
+    description: str = ""
+    reference_images: List[str] = Field(default_factory=list)
+    approved_video_references: List[str] = Field(default_factory=list)
+    scenes: List[str] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _stable_id(cls, values):
+        if isinstance(values, dict):
+            values = dict(values)
+            if not values.get("id"):
+                name = _s(values.get("name")).casefold()
+                values["id"] = hashlib.sha256(
+                    f"object:{name}".encode("utf-8")
+                ).hexdigest()[:16] if name else uuid.uuid4().hex[:16]
+        return values
+
+    @field_validator("name", "description", mode="before")
+    @classmethod
+    def _str(cls, v):
+        return _s(v)
+
+    def visual_description(self) -> str:
+        return self.description
 
 
 class DialogueLine(BaseModel):
@@ -67,6 +169,7 @@ class Scene(BaseModel):
     title: str = ""
     act: str = ""
     chapter: str = "Chapter 1"
+    purpose: str = ""
     narration: str = ""
     is_hero_scene: bool = False
     hero_clip: str = ""
@@ -82,6 +185,14 @@ class Scene(BaseModel):
     camera_move: str = "Slow dolly in"
     camera_angle: str = "Eye level"
     shot_type: str = "Wide establishing"
+    camera_position: str = ""
+    depth_of_field: str = ""
+    background_activity: str = ""
+    movement_direction: str = ""
+    opening_frame: str = ""
+    ending_frame: str = ""
+    generation_method: str = ""
+    required_references: List[str] = Field(default_factory=list)
     lighting: str = "Volumetric god rays"
     atmosphere: str = "none"
     color_grade: str = ""
@@ -94,6 +205,7 @@ class Scene(BaseModel):
     overlay_kind: str = "Title"
     characters: List[str] = Field(default_factory=list)
     environment: str = ""
+    objects: List[str] = Field(default_factory=list)
     stock_query: str = ""
     duration: float = 0.0
     source: str = "original_motion"  # original_motion | ai_image | stock_video | ai_video | comfyui_local | comfyui_remote | flow_manual | upload
@@ -127,6 +239,15 @@ class Scene(BaseModel):
             return [x.strip() for x in v.split(",") if x.strip()]
         return [_s(x) for x in v]
 
+    @field_validator("objects", "required_references", mode="before")
+    @classmethod
+    def _list_of_text(cls, value):
+        if not value:
+            return []
+        if isinstance(value, str):
+            return [item.strip() for item in value.split(",") if item.strip()]
+        return [_s(item) for item in value if _s(item)]
+
     @field_validator("duration", mode="before")
     @classmethod
     def _dur(cls, v):
@@ -135,7 +256,9 @@ class Scene(BaseModel):
         except (IndexError, ValueError):
             return 0.0
 
-    @field_validator("title", "act", "narration", "emotion", "image_prompt", "video_prompt", "negative_prompt",
+    @field_validator("title", "act", "purpose", "narration", "emotion", "image_prompt", "video_prompt", "negative_prompt",
+                     "camera_position", "depth_of_field", "background_activity", "movement_direction",
+                     "opening_frame", "ending_frame", "generation_method",
                      "overlay_text", "environment", "stock_query", "music_cue", mode="before")
     @classmethod
     def _str(cls, v):
@@ -181,6 +304,7 @@ class CinematicPlan(BaseModel):
     storyline: str = ""
     characters: List[Character] = Field(default_factory=list)
     environments: List[Environment] = Field(default_factory=list)
+    objects: List[StoryObject] = Field(default_factory=list)
     visual_identity: str = ""
     music_mood: str = "epic"
     ending: str = ""
@@ -267,9 +391,12 @@ def _treatment_prompt(idea: str, style: str, n: int, dur: float, language: str, 
         f"AUDIENCE: {audience or 'general YouTube audience'}\nLANGUAGE for narration/titles: {language}\n"
         f"SCENES: exactly {n} (each ~{dur:.1f}s).\n{brand_instr}{timing_instr}{extra}\n"
         "Return JSON with keys: title, logline, genre, hook (first-5-seconds hook line), storyline (6-10 sentences "
-        "with a clear beginning, rising conflict, climax and resolution), characters (array of {name, role, look, "
-        "personality, voice}; 'look' must be a precise reusable visual description for consistent images; max 6), "
-        "environments (array of {name, look}; max 8), visual_identity (palette, lenses, lighting signature), "
+        "with a clear beginning, rising conflict, climax and resolution), characters (array of {id, name, role, look, "
+        "age_range, face, hair, eye_colour, body_proportions, clothing, accessories, distinctive_features, "
+        "personality, voice}; 'look' and details must be reusable and consistent; max 6), "
+        "environments (array of {id, name, look, architecture, layout, palette, weather, time_of_day, lighting, "
+        "background_elements, props}; max 8), objects (array of {id, name, description}; only recurring story-important "
+        "props, max 12), visual_identity (palette, lenses, lighting signature), "
         "music_mood (one of epic, dark, uplifting, mysterious, emotional, tense, ambient), ending, youtube_title, "
         "youtube_description (2-3 sentences), tags (10 strings), beats (array of EXACTLY "
         f"{n} strings, one per scene, each 'Act N - what happens on screen', in story order, with escalating "
@@ -280,8 +407,26 @@ def _treatment_prompt(idea: str, style: str, n: int, dur: float, language: str, 
 def _scenes_prompt(treat: dict, style: str, beats: List[str], start_index: int, total: int, dur: float,
                    language: str, prev_summary: str, fixed_narration: Optional[List[str]] = None,
                    channel_name: str = "", voice_branding: bool = False) -> str:
-    chars = "\n".join(f"- {c.get('name')}: {c.get('look')}" for c in treat.get("characters", [])[:6]) or "- none"
-    envs = "\n".join(f"- {e.get('name')}: {e.get('look')}" for e in treat.get("environments", [])[:8]) or "- none"
+    chars = "\n".join(
+        "- " + c.get("name", "") + ": " + "; ".join(
+            str(c.get(key, "")).strip() for key in
+            ("look", "age_range", "face", "hair", "eye_colour", "body_proportions", "clothing",
+             "accessories", "distinctive_features") if c.get(key)
+        )
+        for c in treat.get("characters", [])[:6]
+    ) or "- none"
+    envs = "\n".join(
+        "- " + e.get("name", "") + ": " + "; ".join(
+            str(e.get(key, "")).strip() for key in
+            ("look", "architecture", "layout", "palette", "weather", "time_of_day", "lighting",
+             "background_elements", "props") if e.get(key)
+        )
+        for e in treat.get("environments", [])[:8]
+    ) or "- none"
+    objects = "\n".join(
+        f"- {item.get('name')}: {item.get('description')}"
+        for item in treat.get("objects", [])[:12]
+    ) or "- none"
     words = max(16, int(dur * WORDS_PER_SEC))
     beat_lines = "\n".join(f"{start_index + i + 1}. {b}" for i, b in enumerate(beats))
 
@@ -302,16 +447,21 @@ def _scenes_prompt(treat: dict, style: str, beats: List[str], start_index: int, 
         f"{treat.get('visual_identity')}\nSTORY: {treat.get('storyline')}\n"
         f"RESEARCH SOURCES (use exact entries for quote_evidence_card only):\n"
         f"{json.dumps(treat.get('research_sources') or [], ensure_ascii=False)}\n"
-        f"CHARACTERS:\n{chars}\nENVIRONMENTS:\n{envs}\n"
+        f"CHARACTERS:\n{chars}\nENVIRONMENTS:\n{envs}\nOBJECT BIBLE:\n{objects}\n"
         f"PREVIOUS SCENE: {prev_summary or 'this is the opening'}\n\n"
         f"Write scenes {start_index + 1}-{start_index + len(beats)} of {total} for these beats:\n{beat_lines}\n\n"
         f"Return JSON {{\"scenes\": [...]}} with EXACTLY {len(beats)} objects in order. Each object keys: title, act, "
+        "purpose (why this shot matters in the story), "
         f"{narr_rule}; dialogue (array of {{speaker, line}}, optional, short); emotion; image_prompt (60-90 words, "
         "a single frozen cinematic frame: subject, action, composition, lens, lighting, colour, mood, background, "
         "repeat the exact character look text for any character shown, no text/logos); video_prompt (motion "
         "description for an AI video model: subject motion + camera motion); negative_prompt (comma list of things "
-        "to avoid); camera_move; camera_angle; shot_type; lighting; atmosphere; animation; transition (into the NEXT scene); "
+        "to avoid); camera_move; camera_angle; camera_position; shot_type; depth_of_field; background_activity; "
+        "movement_direction; opening_frame; ending_frame; generation_method; required_references (array of character, "
+        "environment, object or style names); objects (important props shown); lighting; atmosphere; animation; "
+        "transition (into the NEXT scene); "
         "music_cue; sfx; ambience; overlay_text; overlay_kind; characters (names shown); environment (name); "
+        "objects (names from the Object Bible that are visible); "
         "stock_query (2-4 plain English words to find matching stock footage); videoSource (default "
         "\"original_motion\", use \"procedural_3d_2d\" for roughly 20-30% of scenes whose narration contains a "
         "statistic, money amount, date, comparison, or a verified fact); proceduralTemplate (one of "
@@ -614,15 +764,32 @@ def auto_cinematic(idea: str, log=None) -> Dict[str, Any]:
 
 def build_image_prompt(plan: CinematicPlan, scene: Scene, style: str, extra_style: str = "") -> str:
     parts = [scene.image_prompt or scene.narration]
-    looks = {c.name.lower(): c.look for c in plan.characters if c.name}
+    looks = {c.name.lower(): c.visual_description() for c in plan.characters if c.name}
     for name in scene.characters:
         look = looks.get(name.lower())
         if look and look.lower()[:30] not in scene.image_prompt.lower():
             parts.append(f"{name}: {look}")
-    env = next((e.look for e in plan.environments if e.name and e.name.lower() == scene.environment.lower()), "")
+    env = next((e.visual_description() for e in plan.environments
+                if e.name and e.name.lower() == scene.environment.lower()), "")
     if env and env.lower()[:30] not in scene.image_prompt.lower():
         parts.append(f"Setting: {env}")
+    object_descriptions = {item.name.casefold(): item.visual_description()
+                           for item in plan.objects if item.name}
+    for name in scene.objects:
+        description = object_descriptions.get(name.casefold())
+        if description:
+            parts.append(f"Important prop {name}: {description}")
     parts.append(f"{scene.shot_type}, {scene.camera_angle.lower()} angle, {scene.lighting.lower()} lighting")
+    for detail in (
+        f"camera position: {scene.camera_position}" if scene.camera_position else "",
+        f"depth of field: {scene.depth_of_field}" if scene.depth_of_field else "",
+        f"background activity: {scene.background_activity}" if scene.background_activity else "",
+        f"movement direction: {scene.movement_direction}" if scene.movement_direction else "",
+        f"opening frame: {scene.opening_frame}" if scene.opening_frame else "",
+        f"ending frame: {scene.ending_frame}" if scene.ending_frame else "",
+    ):
+        if detail:
+            parts.append(detail)
     if plan.visual_identity:
         parts.append(plan.visual_identity[:200])
     parts.append(cinema.style_prompt(style))

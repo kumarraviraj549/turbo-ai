@@ -52,14 +52,67 @@ def can_spend_paid_video(project_settings: dict, estimate_usd: float) -> bool:
             and budget > 0 and estimate_usd > 0 and spent + estimate_usd <= budget)
 
 
-def export_flow_pack(scene, image_path: Path, out_path: Path) -> Path:
+def export_flow_pack(scene, image_path: Path, out_path: Path, *, plan=None,
+                     visual_bible: Optional[dict] = None, references: Optional[dict] = None,
+                     scene_index: int = 0, aspect_ratio: str = "16:9",
+                     last_frame: Optional[Path] = None) -> Path:
     """Creates a manual Google Flow import pack; no browser or Google web UI automation."""
-    import json
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    characters = {
+        str(getattr(item, "name", "")): (
+            item.visual_description() if hasattr(item, "visual_description")
+            else str(getattr(item, "look", ""))
+        )
+        for item in (getattr(plan, "characters", []) or [])
+    }
+    environment = next((
+        item.visual_description() if hasattr(item, "visual_description")
+        else str(getattr(item, "look", ""))
+        for item in (getattr(plan, "environments", []) or [])
+        if str(getattr(item, "name", "")).casefold() == str(getattr(scene, "environment", "")).casefold()
+    ), "")
+    objects = {
+        str(getattr(item, "name", "")): str(getattr(item, "description", ""))
+        for item in (getattr(plan, "objects", []) or [])
+    }
+    scene_order = [
+        {"index": index + 1, "id": item.id, "title": item.title}
+        for index, item in enumerate(getattr(plan, "scenes", []) or [])
+    ]
+    aspect_match = re.search(r"(\d{1,2})\s*[:x]\s*(\d{1,2})", str(aspect_ratio), re.IGNORECASE)
+    if aspect_match:
+        aspect_ratio = f"{aspect_match.group(1)}:{aspect_match.group(2)}"
     pack = {
         "provider": "Google Flow / Google Vids",
         "automation": False,
+        "project_title": getattr(plan, "title", "") if plan else "",
+        "story_synopsis": (getattr(plan, "storyline", "") or getattr(plan, "logline", "")) if plan else "",
+        "visual_bible": visual_bible or {},
+        "scene_order": scene_order,
+        "scene_index": int(scene_index),
+        "continuity_instructions": (
+            "Maintain visual continuity: preserve character appearance, wardrobe, environment geography, lighting direction, and colour "
+            "treatment across adjacent scenes. Match the storyboard order; do not add text or logos."
+        ),
         "first_frame": str(image_path),
+        "last_frame_guidance": str(last_frame) if last_frame else (
+            "End on a composition that can bridge into the next storyboard scene."
+        ),
+        "character_references": (references or {}).get("characters", []),
+        "environment_references": (references or {}).get("environments", []),
+        "object_references": (references or {}).get("objects", []),
+        "style_references": (references or {}).get("styles", []),
+        "composition_references": (references or {}).get("compositions", []),
+        "character_descriptions": {
+            name: description for name, description in characters.items()
+            if name in (getattr(scene, "characters", []) or [])
+        },
+        "environment_description": environment,
+        "object_descriptions": {
+            name: description for name, description in objects.items()
+            if name.casefold() in {str(value).casefold() for value in (getattr(scene, "objects", []) or [])}
+        },
+        "shot_purpose": getattr(scene, "purpose", ""),
         "prompt": " ".join(filter(None, [
             getattr(scene, "video_prompt", ""), getattr(scene, "subject", ""),
             getattr(scene, "action", ""), getattr(scene, "mood", ""),
@@ -67,12 +120,20 @@ def export_flow_pack(scene, image_path: Path, out_path: Path) -> Path:
         "shot": getattr(scene, "shot_type", ""),
         "lens": getattr(scene, "lens", ""),
         "camera": getattr(scene, "camera_move", ""),
+        "camera_position": getattr(scene, "camera_position", ""),
+        "depth_of_field": getattr(scene, "depth_of_field", ""),
+        "background_activity": getattr(scene, "background_activity", ""),
+        "movement_direction": getattr(scene, "movement_direction", ""),
+        "opening_frame_description": getattr(scene, "opening_frame", ""),
+        "ending_frame_description": getattr(scene, "ending_frame", ""),
         "lighting": getattr(scene, "lighting", ""),
         "negative_prompt": getattr(scene, "negative_prompt", ""),
         "duration_seconds": float(getattr(scene, "duration", 5.0)),
-        "aspect_ratio": "16:9",
+        "aspect_ratio": aspect_ratio,
     }
-    out_path.write_text(json.dumps(pack, indent=2, ensure_ascii=False), encoding="utf-8")
+    temporary = out_path.with_suffix(out_path.suffix + ".tmp")
+    temporary.write_text(json.dumps(pack, indent=2, ensure_ascii=False), encoding="utf-8")
+    temporary.replace(out_path)
     return out_path
 
 
@@ -150,7 +211,7 @@ def generate_comfy_clip(base_url: str, workflow: dict, out_path: Path,
             for item in node_output.get(key) or []:
                 if isinstance(item, dict) and item.get("filename"):
                     suffix = Path(str(item["filename"])).suffix.lower()
-                    if key != "images" and suffix in (".mp4", ".mov", ".webm", ".mkv", ".gif"):
+                    if key != "images" and suffix in (".mp4", ".mov", ".webm", ".mkv"):
                         candidates.append(item)
     if not candidates:
         raise VideoGenError("ComfyUI completed but exposed no downloadable video/image output")
@@ -165,11 +226,37 @@ def generate_comfy_clip(base_url: str, workflow: dict, out_path: Path,
                    timeout=300, retries=2).content
     if len(data) < 100:
         raise VideoGenError("ComfyUI returned an empty output")
-    out_path.write_bytes(data)
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    suffix = Path(str(item["filename"])).suffix.lower()
+    source_path = out_path.with_name(out_path.stem + ".source" + suffix)
+    source_temporary = source_path.with_name(source_path.name + ".part")
+    temporary = out_path.with_name(out_path.stem + ".part" + out_path.suffix)
+    try:
+        source_temporary.write_bytes(data)
+        source_temporary.replace(source_path)
+        if suffix == ".mp4":
+            temporary.write_bytes(data)
+        else:
+            completed = subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-i", str(source_path), "-map", "0:v:0", "-map", "0:a?",
+                 "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart",
+                 str(temporary)],
+                capture_output=True, text=True, timeout=600, check=False,
+            )
+            if completed.returncode or not temporary.is_file() or temporary.stat().st_size < 100:
+                raise VideoGenError(f"Could not normalize ComfyUI video output: {completed.stderr[-300:]}")
+        temporary.replace(out_path)
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
+    finally:
+        source_temporary.unlink(missing_ok=True)
+        temporary.unlink(missing_ok=True)
     if log:
         log(f"🎞️ ComfyUI clip ready: {prompt_id}")
     return {"provider": "comfyui_local", "prompt_id": prompt_id, "filename": item["filename"],
-            "usd": 0.0, "cached": False}
+            "source_path": str(source_path), "usd": 0.0, "cached": False}
 
 
 def _auth() -> dict:
@@ -310,6 +397,7 @@ def generate_ai_clip(
     want_res: str,
     aspect: str,
     first_frame: Optional[Path] = None,
+    last_frame: Optional[Path] = None,
     seed: Optional[int] = None,
     log: Optional[Callable[[str], None]] = None,
     poll_timeout: float = 900,
@@ -325,8 +413,16 @@ def generate_ai_clip(
     if not model:
         raise VideoGenError(f"Unknown OpenRouter video model '{model_id}'")
     params = pick_params(model, want_seconds, want_res, aspect)
-    ck = cache.cache_key("orvid", model_id, prompt, params, seed,
-                         cache.cache_key(first_frame.read_bytes()) if first_frame else "")
+    frame_types = set(model.get("supported_frame_images") or [])
+    if first_frame and "first_frame" not in frame_types:
+        raise VideoGenError(f"Model '{model_id}' does not support first-frame image conditioning.")
+    if last_frame and "last_frame" not in frame_types:
+        raise VideoGenError(f"Model '{model_id}' does not support last-frame image conditioning.")
+    ck = cache.cache_key(
+        "orvid", model_id, prompt, params, seed,
+        cache.cache_key(first_frame.read_bytes()) if first_frame else "",
+        cache.cache_key(last_frame.read_bytes()) if last_frame else "",
+    )
     hit = cache.get_bytes("video", ck, ".mp4")
     if hit:
         out_path.write_bytes(hit)
@@ -334,9 +430,15 @@ def generate_ai_clip(
     body = {"model": model_id, "prompt": prompt[:2500], **params, "generate_audio": False}
     if seed is not None and model.get("seed"):
         body["seed"] = int(seed) % 2 ** 31
-    if first_frame and "first_frame" in (model.get("supported_frame_images") or []):
-        body["frame_images"] = [{"type": "image_url", "image_url": {"url": _first_frame_url(first_frame)},
-                                 "frame_type": "first_frame"}]
+    frame_images = []
+    if first_frame:
+        frame_images.append({"type": "image_url", "image_url": {"url": _first_frame_url(first_frame)},
+                             "frame_type": "first_frame"})
+    if last_frame:
+        frame_images.append({"type": "image_url", "image_url": {"url": _first_frame_url(last_frame)},
+                             "frame_type": "last_frame"})
+    if frame_images:
+        body["frame_images"] = frame_images
     try:
         resp = request("openrouter_video", "POST", OR_VIDEOS, json=body, headers=_auth(), timeout=120, retries=1,
                        max_wait=30, breaker_key="openrouter_video")
@@ -372,7 +474,14 @@ def generate_ai_clip(
     data = request("openrouter_video", "GET", urls[0], headers=_auth(), timeout=300, retries=3).content
     if len(data) < 10000:
         raise VideoGenError("OpenRouter returned an empty video file")
-    out_path.write_bytes(data)
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = out_path.with_name(out_path.stem + ".part" + out_path.suffix)
+    try:
+        temporary.write_bytes(data)
+        temporary.replace(out_path)
+    finally:
+        temporary.unlink(missing_ok=True)
     cache.put_bytes("video", ck, ".mp4", data)
     usd = (job.get("usage") or {}).get("cost")
     if usd is None:

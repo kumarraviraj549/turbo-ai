@@ -5,8 +5,6 @@ from typing import Dict, List, Tuple
 from PIL import Image, ImageFilter, ImageStat
 import cv2
 import numpy as np
-import subprocess
-from pathlib import Path
 
 
 def _dhash(path: Path) -> int:
@@ -19,7 +17,10 @@ def _dhash(path: Path) -> int:
     return value
 
 
-def inspect_project(plan, scene_states: Dict, character_refs: Dict, target_size: Tuple[int, int]) -> Dict:
+def inspect_project(
+    plan, scene_states: Dict, character_refs: Dict, target_size: Tuple[int, int],
+    include_video: bool = False,
+) -> Dict:
     """Returns actionable warnings without uploading images or blocking the render."""
     issues: List[str] = []
     checked = []
@@ -72,8 +73,94 @@ def inspect_project(plan, scene_states: Dict, character_refs: Dict, target_size:
         issues.append(f"Only {len(checked)} of {expected_stills} generated scene stills were available to inspect.")
     if not checked:
         issues.append("No scene stills were available to inspect.")
-    return {"status": "review" if issues or not checked else "passed", "checked_scenes": len(checked),
-            "scenes": checked, "issues": issues}
+    video_checks = []
+    if include_video:
+        for index, scene in enumerate(plan.scenes, 1):
+            state = scene_states.get(scene.id) or {}
+            clip = next(
+                (path for path in (state.get("clip"), getattr(scene, "hero_clip", ""))
+                 if path and Path(path).is_file()),
+                "",
+            )
+            if not clip:
+                continue
+            report = inspect_clip(Path(clip), max_samples=24)
+            video_checks.append({
+                "scene_id": scene.id, "scene": scene.title or f"Scene {index}",
+                "path": str(clip), **report,
+            })
+            issues.extend(
+                f"Scene {index} ({scene.title}): {message}"
+                for message in report["issues"]
+            )
+    return {
+        "status": "review" if issues or not checked else "passed",
+        "checked_scenes": len(checked), "scenes": checked,
+        "video_checks": video_checks, "issues": issues,
+        "confidence": 0.55,
+        "scope": "local image heuristics; not semantic or face-recognition analysis",
+    }
+
+
+def inspect_clip(video_path: Path, max_samples: int = 24) -> dict:
+    """Sample a clip for decode, blur, frozen-frame and large luminance-jump heuristics."""
+    video_path = Path(video_path)
+    if not video_path.is_file():
+        return {"status": "fail", "issues": ["Video clip is missing."], "checks": {}}
+    capture = cv2.VideoCapture(str(video_path))
+    if not capture.isOpened():
+        return {"status": "fail", "issues": ["Video clip could not be decoded."], "checks": {}}
+    try:
+        frame_count = max(0, int(capture.get(cv2.CAP_PROP_FRAME_COUNT)))
+        width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        sample_count = min(max(1, int(max_samples)), max(1, frame_count))
+        positions = np.linspace(0, max(0, frame_count - 1), sample_count, dtype=int)
+        frames = []
+        for position in positions:
+            capture.set(cv2.CAP_PROP_POS_FRAMES, int(position))
+            ok, frame = capture.read()
+            if not ok:
+                continue
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            small = cv2.resize(gray, (160, 90), interpolation=cv2.INTER_AREA)
+            blur_score = float(cv2.Laplacian(small, cv2.CV_64F).var())
+            frames.append((small, float(small.mean()) / 255.0, blur_score))
+    finally:
+        capture.release()
+    issues = []
+    if not frames:
+        return {
+            "status": "fail", "issues": ["Video clip contains no sampled decodable frames."],
+            "checks": {"width": width, "height": height, "sampled_frames": 0},
+            "confidence": 0.95,
+        }
+    blur_scores = [item[2] for item in frames]
+    differences = [
+        float(cv2.absdiff(left[0], right[0]).mean()) / 255.0
+        for left, right in zip(frames, frames[1:])
+    ]
+    luminance_jumps = [abs(left[1] - right[1]) for left, right in zip(frames, frames[1:])]
+    if float(np.median(blur_scores)) < 18.0:
+        issues.append("Sampled frames have low edge detail; check for blur or intentionally soft focus.")
+    if len(differences) >= 3 and sum(value < 0.0015 for value in differences) >= 3:
+        issues.append("Several sampled frames are nearly identical; verify that motion is intentional.")
+    if luminance_jumps and float(np.percentile(luminance_jumps, 95)) > 0.28:
+        issues.append("Large sampled brightness jumps may indicate flicker or abrupt exposure changes.")
+    return {
+        "status": "review" if issues else "passed",
+        "issues": issues,
+        "checks": {
+            "width": width, "height": height, "frames": frame_count,
+            "sampled_frames": len(frames),
+            "median_laplacian_variance": round(float(np.median(blur_scores)), 2),
+            "near_identical_sample_pairs": sum(value < 0.0015 for value in differences),
+            "p95_luminance_jump": round(float(np.percentile(luminance_jumps, 95)), 4)
+            if luminance_jumps else 0.0,
+        },
+        "confidence": 0.55,
+        "note": "Heuristic only; intentional static shots, soft focus and cuts can trigger warnings.",
+    }
 
 
 def inspect_render(video_path: Path) -> dict:

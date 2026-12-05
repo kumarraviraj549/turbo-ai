@@ -10,6 +10,7 @@ import html
 import html.parser
 import ipaddress
 import json
+import math
 import os
 import random
 import re
@@ -26,7 +27,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import alignment, audio, cinema, comfyui_bridge, images, otio_export, planner, procedural, quality, render, timeline_qa, tts, video
+from . import advanced_features, ai_music_director, alignment, audio, cache, cinema, comfyui_bridge, images, otio_export, planner, procedural, quality, render, timeline_qa, tts, video, video_generation
 from .config import STUDIO_ROOT
 from workers import blender_worker, manim_worker
 
@@ -56,11 +57,25 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "char_refs": {}, "ai_video_model": "", "ai_video_res": "720p", "ai_video_budget": 0.0,
     "ai_video_fallback_source": "original_motion",
     "allow_paid_video": False, "paid_video_provider": "openrouter", "paid_video_budget_usd": 0.0,
-    "paid_video_spent_usd": 0.0, "hero_video_budget_count": 0, "hero_video_budget_seconds": 0.0,
+    "paid_video_spent_usd": 0.0, "remote_comfy_estimate_usd": 0.0,
+    "hero_video_budget_count": 0, "hero_video_budget_seconds": 0.0,
     "hero_gpu_budget_minutes": 0.0, "comfyui_url": "", "comfyui_workflow_json": "",
     "comfyui_video_preset": "wan22_video", "comfyui_edit_preset": "flux_kontext_edit",
     "comfyui_edit_workflow_json": "", "comfyui_lipsync_preset": "musetalk_lipsync",
     "comfyui_lipsync_workflow_json": "",
+    "advanced_object_edit_prompt": "", "advanced_object_edit_operation": "remove",
+    "advanced_object_edit_mask_path": "", "advanced_motion_preset": "straight",
+    "advanced_outpaint_ratio": "16:9 to 9:16", "advanced_outpaint_subject_x": 0.5,
+    "advanced_outpaint_subject_y": 0.5, "advanced_enhancement_preset": "Natural cinematic",
+    "advanced_enhancement_enabled": False, "advanced_performance_consent": False,
+    "comfyui_video_edit_preset": "video_object_edit",
+    "comfyui_video_edit_workflow_json": "",
+    "soundtrack_styles": [], "soundtrack_natural_language": "",
+    "soundtrack_calmness": 0.75, "soundtrack_warmth": 0.75,
+    "soundtrack_beauty": 0.85, "soundtrack_uplift": 0.55,
+    "soundtrack_dramatic": 0.55, "soundtrack_density": 0.55,
+    "soundtrack_activity": 0.35, "soundtrack_complexity": 0.45,
+    "soundtrack_tempo": 82, "music_uniqueness_threshold": 0.82,
     "comfyui_remote": False, "frame_interpolation": "none", "upscale_stills": False,
     "vulkan_upscale": False,
     "export_encoder": "auto", "export_bitrate_mbps": 0, "export_passes": 1,
@@ -419,27 +434,82 @@ def attach_hero_clip(p: "Project", beat_index: int, uploaded_bytes: bytes, filen
     directory = p.dir / "hero_clips"
     directory.mkdir(parents=True, exist_ok=True)
     safe = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(filename).name)[:80] or "hero.mp4"
-    target = directory / f"beat_{int(beat_index) + 1:02d}_{safe}"
-    temporary = target.with_suffix(target.suffix + ".part")
+    suffix = Path(safe).suffix.lower()
+    if suffix not in (".mp4", ".mov", ".m4v", ".webm", ".mkv"):
+        raise ValueError("Hero clip must be an MP4, MOV, M4V, WebM, or MKV video.")
+    token = uuid.uuid4().hex[:10]
+    original = directory / f"beat_{int(beat_index) + 1:02d}_{token}_source{suffix}"
+    temporary = original.with_suffix(original.suffix + ".part")
     temporary.write_bytes(uploaded_bytes)
-    probe = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_type",
-         "-of", "csv=p=0", str(temporary)], capture_output=True, text=True, timeout=30,
-    )
+    try:
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_type",
+             "-of", "csv=p=0", str(temporary)], capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        temporary.unlink(missing_ok=True)
+        raise RuntimeError("Could not inspect the uploaded Hero video with ffprobe.") from exc
     if probe.returncode or "video" not in probe.stdout:
         temporary.unlink(missing_ok=True)
         raise ValueError("Uploaded Hero asset is not a readable video.")
-    temporary.replace(target)
+    temporary.replace(original)
+    target = directory / f"beat_{int(beat_index) + 1:02d}_{token}.mp4"
+    normalized = target.with_name(target.stem + ".part.mp4")
+    try:
+        result = subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", str(original), "-map", "0:v:0", "-map", "0:a?",
+             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart",
+             str(normalized)],
+            capture_output=True, text=True, timeout=600, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        normalized.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"Could not normalize uploaded Hero clip; the original is preserved at {original}."
+        ) from exc
+    try:
+        normalized_probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_type",
+             "-of", "csv=p=0", str(normalized)], capture_output=True, text=True, timeout=30, check=False,
+        ) if result.returncode == 0 and normalized.is_file() else None
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        normalized.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"Could not validate normalized Hero clip; the original is preserved at {original}."
+        ) from exc
+    if (result.returncode or not normalized_probe or normalized_probe.returncode
+            or "video" not in normalized_probe.stdout or normalized.stat().st_size == 0):
+        normalized.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"Could not normalize uploaded Hero clip; the original is preserved at {original}. "
+            f"{(result.stderr or '')[-300:]}"
+        )
+    normalized.replace(target)
     beats[int(beat_index)]["hero_clip"] = str(target)
     beats[int(beat_index)]["hero_clip_sha256"] = hashlib.sha256(uploaded_bytes).hexdigest()
+    beats[int(beat_index)]["hero_clip_original"] = str(original)
     p.data["hero_beats"] = beats
     scene_id = beats[int(beat_index)].get("scene_id")
-    if p.plan and scene_id:
-        for scene in p.plan.scenes:
+    plan = p.plan
+    if plan and scene_id:
+        for scene in plan.scenes:
             if scene.id == scene_id:
                 scene.hero_clip = str(target)
                 break
-        p.set_plan(p.plan)
+        p.set_plan(plan)
+        state = p.state(scene_id)
+        version_id = f"import_{token}"
+        version = {
+            "id": version_id, "path": str(target), "original_path": str(original),
+            "provider": "manual_import", "model": "", "mode": "imported_clip",
+            "prompt": "", "negative_prompt": "", "references": {},
+            "seed": None, "parameters": {}, "estimated_cost_usd": 0.0,
+            "actual_cost_usd": 0.0, "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "status": "approved", "approved": True, "cached": False,
+        }
+        state.setdefault("video_versions", []).append(version)
+        state["active_video_version"] = version_id
+        state["hero_clip"] = str(target)
     p.save()
     return target
 
@@ -564,6 +634,22 @@ class Project:
                 if k not in keep:
                     states.pop(k)
             ensure_visual_bible(self)
+            if not self.data.get("original_music") and not self.data.get("music_brief_candidates"):
+                styles = list(self.settings.get("soundtrack_styles") or [])
+                language = str(self.settings.get("soundtrack_natural_language") or "")
+                brief = ai_music_director.create_music_brief(self, language, styles)
+                brief.update({
+                    "calmness": float(self.settings.get("soundtrack_calmness", 0.75)),
+                    "emotional_warmth": float(self.settings.get("soundtrack_warmth", 0.75)),
+                    "beauty": float(self.settings.get("soundtrack_beauty", 0.85)),
+                    "uplifting_intensity": float(self.settings.get("soundtrack_uplift", 0.55)),
+                    "dramatic_intensity": float(self.settings.get("soundtrack_dramatic", 0.55)),
+                    "instrument_density": float(self.settings.get("soundtrack_density", 0.55)),
+                    "rhythmic_activity": float(self.settings.get("soundtrack_activity", 0.35)),
+                    "musical_complexity": float(self.settings.get("soundtrack_complexity", 0.45)),
+                    "tempo": int(self.settings.get("soundtrack_tempo", brief["tempo"])),
+                })
+                self.data["music_brief_candidates"] = [brief]
 
     def _seed_for(self, i: int) -> int:
         base = int(self.settings.get("seed") or 0) or int(hashlib.sha1(self.id.encode()).hexdigest()[:6], 16)
@@ -613,6 +699,8 @@ def _default_visual_bible(project_id: str, required: bool = True) -> Dict[str, A
         "globalNegativePrompt": VISUAL_BIBLE_NEGATIVE,
         "seedBase": int(hashlib.sha256(project_id.encode("utf-8")).hexdigest()[:8], 16),
         "characters": [],
+        "environments": [],
+        "objects": [],
         "masterReferencePath": "",
         "approved": False,
         "required": required,
@@ -640,6 +728,27 @@ def ensure_visual_bible(p: Project) -> Dict[str, Any]:
 
     plan = p.plan if hasattr(p, "plan") else None
     if plan:
+        def entity_records(items):
+            records = {}
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                for key in ("id", "name"):
+                    value = str(item.get(key) or "").casefold()
+                    if value:
+                        records[value] = item
+            return records
+
+        def bible_identity(items):
+            return sorted(
+                (
+                    str(item.get("id", "")),
+                    str(item.get("name", "")).casefold(),
+                    str(item.get("description", "")),
+                )
+                for item in items if isinstance(item, dict)
+            )
+
         existing = {str(item.get("name", "")).lower(): item for item in bible.get("characters", [])
                     if isinstance(item, dict)}
         old_refs = getattr(p, "settings", {}).get("char_refs", {})
@@ -652,12 +761,40 @@ def ensure_visual_bible(p: Project) -> Dict[str, Any]:
             characters.append({
                 "id": previous.get("id") or hashlib.sha256(character.name.lower().encode("utf-8")).hexdigest()[:12],
                 "name": character.name,
-                "description": character.look,
+                "description": character.visual_description(),
                 "referenceImagePath": reference,
+                "approvedVideoReferences": character.approved_video_references,
             })
-        if bible.get("approved") and characters != bible.get("characters", []):
+        if bible.get("approved") and bible_identity(characters) != bible_identity(bible.get("characters", [])):
             bible["approved"] = False
         bible["characters"] = characters
+        environments = []
+        existing_environments = entity_records(bible.get("environments", []))
+        for environment in plan.environments:
+            previous = existing_environments.get(environment.id.casefold()) or \
+                existing_environments.get(environment.name.casefold(), {})
+            if not environment.reference_images and previous.get("referenceImages"):
+                environment.reference_images = list(previous["referenceImages"])
+            environments.append({
+                **environment.model_dump(mode="json"),
+                "description": environment.visual_description(),
+            })
+        objects = []
+        existing_objects = entity_records(bible.get("objects", []))
+        for item in plan.objects:
+            previous = existing_objects.get(item.id.casefold()) or existing_objects.get(item.name.casefold(), {})
+            if not item.reference_images and previous.get("referenceImages"):
+                item.reference_images = list(previous["referenceImages"])
+            objects.append(item.model_dump(mode="json"))
+        if bible.get("approved") and (
+            bible_identity(environments) != bible_identity(bible.get("environments", []))
+            or bible_identity(objects) != bible_identity(bible.get("objects", []))
+        ):
+            bible["approved"] = False
+        bible["environments"] = environments
+        bible["objects"] = objects
+        if isinstance(data.get("plan"), dict):
+            data["plan"] = plan.model_dump(by_alias=True)
     return bible
 
 
@@ -869,6 +1006,18 @@ def scene_refs(p: Project, sc: planner.Scene) -> List[Path]:
                 or next((v for k, v in cref.items() if k.lower() == name.lower()), None))
         if path and Path(path).exists():
             refs.append(Path(path))
+    plan = p.plan
+    if plan:
+        environment = next((item for item in plan.environments
+                            if item.name.casefold() == sc.environment.casefold()), None)
+        if environment:
+            refs.extend(Path(path) for path in environment.reference_images
+                        if path and Path(path).is_file())
+        objects = {item.name.casefold(): item for item in plan.objects if item.name}
+        for name in sc.objects:
+            item = objects.get(name.casefold())
+            if item:
+                refs.extend(Path(path) for path in item.reference_images if path and Path(path).is_file())
     return list(dict.fromkeys(refs))[:4]
 
 
@@ -981,6 +1130,10 @@ def ensure_visual(p: Project, sc: planner.Scene, log: Callable[[str], None],
     s = p.settings
     src = sc.source
     W, H, _ = render_size(s)
+    # An explicitly attached clip takes precedence over generated visuals for any scene.
+    attached_hero = getattr(sc, "hero_clip", "") or st.get("hero_clip") or st.get("flow_manual_clip")
+    if attached_hero and Path(attached_hero).is_file():
+        return "video", Path(attached_hero)
     if src == "upload":
         up = st.get("upload")
         if up and Path(up).exists():
@@ -1047,13 +1200,74 @@ def ensure_visual(p: Project, sc: planner.Scene, log: Callable[[str], None],
                 first = ensure_image(p, sc, log)
             pack = p.scene_dir(sc.id) / "flow_pack.json"
             try:
-                video.export_flow_pack(sc, Path(first), pack)
+                bible = ensure_visual_bible(p)
+                character_references = []
+                for character in bible.get("characters", []):
+                    if character.get("name") in sc.characters:
+                        reference = character.get("referenceImagePath")
+                        if reference and Path(reference).is_file():
+                            character_references.append(str(reference))
+                master_reference = bible.get("masterReferencePath", "")
+                flow_references = {
+                    "characters": character_references,
+                    "styles": [master_reference] if master_reference and Path(master_reference).is_file() else [],
+                    "environments": [], "objects": [], "compositions": [],
+                }
+                environment = next(
+                    (item for item in (p.plan.environments if p.plan else [])
+                     if item.name.casefold() == sc.environment.casefold()),
+                    None,
+                )
+                if environment:
+                    flow_references["environments"].extend(
+                        path for path in environment.reference_images if path and Path(path).is_file()
+                    )
+                object_map = {
+                    item.name.casefold(): item for item in (p.plan.objects if p.plan else [])
+                }
+                for object_name in sc.objects:
+                    item = object_map.get(object_name.casefold())
+                    if item:
+                        flow_references["objects"].extend(
+                            path for path in item.reference_images if path and Path(path).is_file()
+                        )
+                reference_root = p.scene_dir(sc.id) / "video_references"
+                reference_files = list(reference_root.iterdir()) if reference_root.is_dir() else []
+                first_references = [path for path in reference_files if path.is_file() and path.stem.endswith("_first")]
+                last_references = [path for path in reference_files if path.is_file() and path.stem.endswith("_last")]
+                if first_references:
+                    first = max(first_references, key=lambda path: path.stat().st_mtime)
+                flow_last_frame = None
+                if last_references:
+                    flow_last_frame = max(last_references, key=lambda path: path.stat().st_mtime)
+                elif st.get("flow_last_frame") and Path(st["flow_last_frame"]).is_file():
+                    flow_last_frame = Path(st["flow_last_frame"])
+                for reference_path in reference_files:
+                    name = reference_path.stem.casefold()
+                    if not reference_path.is_file():
+                        continue
+                    if "_environment_" in name:
+                        flow_references["environments"].append(str(reference_path))
+                    elif "_object_" in name:
+                        flow_references["objects"].append(str(reference_path))
+                    elif "_style_" in name:
+                        flow_references["styles"].append(str(reference_path))
+                    elif "_composition_" in name:
+                        flow_references["compositions"].append(str(reference_path))
+                    elif "_character_" in name:
+                        flow_references["characters"].append(str(reference_path))
+                video.export_flow_pack(
+                    sc, Path(first), pack, plan=p.plan, visual_bible=bible,
+                    references=flow_references,
+                    scene_index=next(
+                        (index + 1 for index, item in enumerate(p.plan.scenes) if item.id == sc.id), 0,
+                    ) if p.plan else 0,
+                    aspect_ratio=str(s.get("aspect", "16:9")),
+                    last_frame=flow_last_frame,
+                )
                 log(f"🧳 Flow pack ready for manual generation: {pack}")
             except Exception as exc:
                 log(f"⚠️ Flow pack export failed: {exc}")
-            attached = sc.hero_clip or st.get("hero_clip") or st.get("flow_manual_clip")
-            if attached and Path(attached).is_file():
-                return "video", Path(attached)
             log("🎬 Flow is manual: generate externally, then import the MP4 in the Hero Clips drawer.")
         else:
             log("🎥 Flow/manual true-video generation is restricted to marked hero scenes.")
@@ -1081,12 +1295,17 @@ def ensure_visual(p: Project, sc: planner.Scene, log: Callable[[str], None],
             reserved = False
             if estimate_usd is not None and model:
                 with p.lock:
-                    if video.can_spend_paid_video(s, estimate_usd):
+                    daily_reserved = cache.reserve_video_budget(
+                        estimate_usd,
+                    )
+                    if daily_reserved and video.can_spend_paid_video(s, estimate_usd):
                         s["paid_video_spent_usd"] = (
                             float(s.get("paid_video_spent_usd", 0.0)) + estimate_usd
                         )
                         reserved = True
                         p.save()
+                    elif daily_reserved:
+                        cache.settle_video_budget(estimate_usd, 0.0)
             if reserved:
                 first = st.get("locked_image") or st.get("image")
                 try:
@@ -1101,6 +1320,7 @@ def ensure_visual(p: Project, sc: planner.Scene, log: Callable[[str], None],
                         cached = bool(result.get("cached", False))
                         actual_usd = max(0.0, float(result.get("usd", 0.0) or 0.0))
                         settled_usd = 0.0 if cached else max(estimate_usd, actual_usd)
+                        cache.settle_video_budget(estimate_usd, settled_usd)
                         s["paid_video_spent_usd"] = max(
                             0.0, float(s.get("paid_video_spent_usd", 0.0))
                             - estimate_usd + settled_usd,
@@ -1111,6 +1331,7 @@ def ensure_visual(p: Project, sc: planner.Scene, log: Callable[[str], None],
                     return "video", out
                 except Exception as exc:
                     # The provider may have accepted and billed the job before the error surfaced.
+                    cache.settle_video_budget(estimate_usd, estimate_usd)
                     log(f"⚠️ Paid AI video fallback: {exc}")
             elif not model:
                 log("🎥 Paid AI video has no model selected; using local fallback.")
@@ -1124,6 +1345,266 @@ def ensure_visual(p: Project, sc: planner.Scene, log: Callable[[str], None],
     if src == "original_motion":
         return "image", ensure_image(p, sc, log)
     return "image", ensure_image(p, sc, log)
+
+
+def generate_video_candidates(
+        p: Project,
+        scene_id: str,
+        request: video_generation.VideoGenerationRequest,
+        *,
+        routing_mode: str = "free",
+        provider_id: str = "",
+        premium_approved: bool = False,
+        should_cancel: Optional[Callable[[], bool]] = None,
+) -> List[dict]:
+        """Generate immutable candidate clips; only an explicit approval changes the timeline source."""
+        plan = p.plan
+        scene = next((item for item in (plan.scenes if plan else []) if item.id == scene_id), None)
+        if scene is None:
+            raise ValueError(f"Storyboard scene {scene_id!r} no longer exists.")
+        manager = video_generation.VideoGenerationManager()
+        discovered = manager.discover(p.settings)
+        if provider_id:
+            discovered = [(cap, cfg) for cap, cfg in discovered if cap.provider_id == provider_id]
+        if not discovered:
+            raise ValueError(
+                "No video-generation provider is configured. Add a compatible ComfyUI API workflow or import a "
+                "Google Flow clip manually."
+            )
+        providers = [cap for cap, _ in discovered]
+        configs = {cap.provider_id: cfg for cap, cfg in discovered}
+        estimate = None
+        selected_paid = None
+        for cap, cfg in discovered:
+            if not cap.paid:
+                continue
+            selected_paid = cap
+            if cap.provider_id == "openrouter":
+                model = cfg.get("model") or {}
+                estimate = video.estimate_cost(model, request.duration, request.resolution)
+            else:
+                try:
+                    estimate = float(p.settings.get("remote_comfy_estimate_usd", 0.0))
+                except (TypeError, ValueError):
+                    estimate = None
+            break
+        estimate_total = estimate * request.variations if estimate is not None else None
+        daily = cache.usage_today()
+        daily_budget = cache.video_daily_budget()
+        daily_allows = bool(
+            estimate_total is not None and daily_budget > 0
+            and float(daily.get("video_usd", 0.0) or 0.0)
+            + float(daily.get("video_usd_reserved", 0.0) or 0.0) + estimate_total <= daily_budget
+        )
+        project_allows = bool(
+            estimate_total is not None and video.can_spend_paid_video(p.settings, estimate_total)
+        )
+        budget_allows = daily_allows and project_allows
+        if routing_mode == "premium" and selected_paid and estimate_total is not None:
+            # Selection charges and reserves one candidate at a time; the aggregate estimate was shown for approval.
+            choice = video_generation.choose_provider(
+                "premium", request, providers,
+                paid_allowed=bool(p.settings.get("allow_paid_video", False)),
+                premium_approved=premium_approved, paid_estimate_usd=estimate_total,
+                budget_allows=budget_allows,
+            )
+        else:
+            choice = video_generation.choose_provider(
+                routing_mode, request, providers,
+                paid_allowed=bool(p.settings.get("allow_paid_video", False)),
+                premium_approved=premium_approved, paid_estimate_usd=estimate_total,
+                budget_allows=budget_allows,
+            )
+        provider = next(cap for cap in providers if cap.provider_id == choice.provider_id)
+        provider_config = configs[provider.provider_id]
+        if provider.paid and (estimate is None or estimate <= 0):
+            raise ValueError("The selected paid provider has no known positive estimate; no request was made.")
+
+        request.validate_reference_files()
+        if request.mode in (video_generation.GenerationMode.IMAGE_TO_VIDEO,
+                            video_generation.GenerationMode.FIRST_FRAME) \
+                and not request.references.first_frame:
+            reference = p.state(scene_id).get("locked_image") or p.state(scene_id).get("image")
+            if reference and Path(reference).is_file():
+                request = request.model_copy(update={
+                    "references": request.references.model_copy(update={"first_frame": Path(reference)}),
+                })
+            else:
+                raise ValueError("First-frame mode needs a scene image or an uploaded first-frame reference.")
+        request.validate_reference_files()
+        if should_cancel and should_cancel():
+            raise Cancelled()
+
+        count = request.variations if request.mode == video_generation.GenerationMode.VARIATIONS else 1
+        if request.mode == video_generation.GenerationMode.VARIATIONS and request.seed is None:
+            request = request.model_copy(update={"seed": random.randint(1, 2 ** 31 - count)})
+        versions = p.state(scene_id).setdefault("video_versions", [])
+        request_fingerprint = _fp(
+            request.model_dump(mode="json"), provider.provider_id,
+            provider.model_id, provider_config.get("endpoint", ""),
+            provider_config.get("workflow_path", ""), provider_config.get("workflow", {}),
+            [(name, _reference_sig(str(path))) for name, path in request.references.image_paths()],
+            _file_sig(str(request.source_video or request.references.source_video))
+            if request.source_video or request.references.source_video else "",
+        )
+        cached = next((item for item in reversed(versions)
+                       if item.get("fingerprint") == request_fingerprint and Path(item.get("path", "")).is_file()
+                       and item.get("status") != "rejected"), None)
+        if cached and count == 1:
+            p.log(f"♻️ Reusing unchanged video candidate for “{scene.title}”.")
+            return [cached]
+
+        results = []
+        for index in range(count):
+            if should_cancel and should_cancel():
+                raise Cancelled()
+            variant_request = request
+            if request.mode == video_generation.GenerationMode.VARIATIONS:
+                variant_request = request.model_copy(update={"seed": int(request.seed) + index})
+            variant_fingerprint = (
+                _fp(request_fingerprint, variant_request.seed)
+                if request.mode == video_generation.GenerationMode.VARIATIONS
+                else request_fingerprint
+            )
+            cached_variant = next((
+                item for item in reversed(versions)
+                if item.get("fingerprint") == variant_fingerprint
+                and Path(item.get("path", "")).is_file()
+                and item.get("status") != "rejected"
+            ), None)
+            if cached_variant:
+                results.append(cached_variant)
+                p.log(f"♻️ Reusing unchanged video candidate {index + 1}/{count} for “{scene.title}”.")
+                continue
+            if provider.paid:
+                if not cache.reserve_video_budget(float(estimate)):
+                    raise PermissionError("The daily video budget is already reserved or exhausted.")
+                with p.lock:
+                    if not video.can_spend_paid_video(p.settings, float(estimate)):
+                        cache.settle_video_budget(float(estimate), 0.0)
+                        raise PermissionError("The project paid-video budget is exhausted.")
+                    p.settings["paid_video_spent_usd"] = (
+                        float(p.settings.get("paid_video_spent_usd", 0.0) or 0.0) + float(estimate)
+                    )
+                    p.save()
+            version_id = f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}_{uuid.uuid4().hex[:8]}"
+            output = p.scene_dir(scene_id) / "video_versions" / f"{version_id}.mp4"
+            result = {}
+            budget_settled = False
+            try:
+                result = manager.generate(
+                    provider, provider_config, variant_request, output,
+                    should_cancel=should_cancel, log=p.log,
+                )
+                result["path"] = str(output)
+                reported_cost = result.get("usd")
+                try:
+                    settled_cost = float(estimate) if reported_cost is None else float(reported_cost)
+                except (TypeError, ValueError):
+                    settled_cost = float(estimate) if provider.paid else 0.0
+                if not math.isfinite(settled_cost) or settled_cost < 0:
+                    settled_cost = float(estimate) if provider.paid else 0.0
+                if provider.paid:
+                    result["settled_cost_usd"] = settled_cost
+                timestamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                metadata = video_generation.generation_metadata(
+                    variant_request, provider, result, timestamp=timestamp,
+                    cost_estimate_usd=float(estimate) if provider.paid else 0.0,
+                )
+                metadata.update({"id": version_id, "fingerprint": variant_fingerprint})
+                with p.lock:
+                    p.state(scene_id).setdefault("video_versions", []).append(metadata)
+                    if provider.paid:
+                        cache.settle_video_budget(float(estimate), settled_cost)
+                        budget_settled = True
+                        p.settings["paid_video_spent_usd"] = max(
+                            0.0, float(p.settings.get("paid_video_spent_usd", 0.0) or 0.0)
+                            - float(estimate) + settled_cost,
+                        )
+                        p.data["spent_usd"] = float(p.data.get("spent_usd", 0.0) or 0.0) + settled_cost
+                    p.save()
+                results.append(metadata)
+                p.log(f"🎞️ Candidate {index + 1}/{count} ready for “{scene.title}” ({provider.display_name}).")
+            except Exception:
+                if provider.paid and not budget_settled:
+                    reported_cost = result.get("usd")
+                    try:
+                        settled_cost = float(estimate) if reported_cost is None else float(reported_cost)
+                    except (TypeError, ValueError):
+                        settled_cost = float(estimate)
+                    if not math.isfinite(settled_cost) or settled_cost < 0:
+                        settled_cost = float(estimate)
+                    cache.settle_video_budget(float(estimate), settled_cost)
+                    if result.get("path"):
+                        with p.lock:
+                            p.settings["paid_video_spent_usd"] = max(
+                                0.0, float(p.settings.get("paid_video_spent_usd", 0.0) or 0.0)
+                                - float(estimate) + settled_cost,
+                            )
+                            p.data["spent_usd"] = (
+                                float(p.data.get("spent_usd", 0.0) or 0.0) + settled_cost
+                            )
+                            p.save()
+                raise
+        return results
+
+
+def approve_video_version(p: Project, scene_id: str, version_id: str) -> Path:
+        scene = next((item for item in (p.plan.scenes if p.plan else []) if item.id == scene_id), None)
+        if scene is None:
+            raise ValueError(f"Storyboard scene {scene_id!r} no longer exists.")
+        state = p.state(scene_id)
+        version = next((item for item in state.get("video_versions", []) if item.get("id") == version_id), None)
+        if not version or version.get("status") == "rejected":
+            raise ValueError("The selected video candidate is missing or rejected.")
+        path = Path(version.get("path", ""))
+        if not path.is_file():
+            raise FileNotFoundError(f"Video candidate is missing: {path}")
+        prior = getattr(scene, "hero_clip", "") or state.get("hero_clip", "")
+        if prior and prior != str(path):
+            state.setdefault("video_active_history", []).append(prior)
+        version["approved"] = True
+        version["status"] = "approved"
+        state["active_video_version"] = version_id
+        state["hero_clip"] = str(path)
+        plan = p.plan
+        if plan is None:
+            raise ValueError("This project has no storyboard plan.")
+        active_scene = next((item for item in plan.scenes if item.id == scene_id), None)
+        if active_scene is None:
+            raise ValueError(f"Storyboard scene {scene_id!r} no longer exists.")
+        active_scene.hero_clip = str(path)
+        p.set_plan(plan)
+        p.save()
+        return path
+
+
+def reject_video_version(p: Project, scene_id: str, version_id: str) -> None:
+        state = p.state(scene_id)
+        version = next((item for item in state.get("video_versions", []) if item.get("id") == version_id), None)
+        if not version:
+            raise ValueError("The selected video candidate does not exist.")
+        version["status"] = "rejected"
+        version["approved"] = False
+        if state.get("active_video_version") == version_id:
+            state.pop("active_video_version", None)
+            previous = state.get("video_active_history", [])
+            restore = next((item for item in reversed(previous) if Path(item).is_file()), "")
+            if restore:
+                state["hero_clip"] = restore
+            else:
+                state.pop("hero_clip", None)
+            plan = p.plan
+            if plan:
+                for scene in plan.scenes:
+                    if scene.id == scene_id:
+                        scene.hero_clip = restore
+                p.set_plan(plan)
+        p.save()
+
+
+def restore_video_version(p: Project, scene_id: str, version_id: str) -> Path:
+        return approve_video_version(p, scene_id, version_id)
 
 
 def ensure_voice(p: Project, sc: planner.Scene, log: Callable[[str], None]) -> List[Dict[str, Any]]:
@@ -1397,11 +1878,18 @@ class JobManager:
     def start_plan(self, p: Project, script: str = "", extra: str = "") -> bool:
         return self._submit(p, "plan", lambda p, ev: run_plan(p, ev, script, extra))
 
-    def start_full(self, p: Project, script: str = "", extra: str = "", auto_settings: bool = False) -> bool:
+    def start_full(self, p: Project, script: str = "", extra: str = "", auto_settings: bool = False,
+                   preserve_auto_settings: Optional[List[str]] = None) -> bool:
         """One-click: (Auto Cinematic settings) -> story & plan -> all assets -> final film."""
         def job(p: Project, ev: threading.Event):
             if auto_settings:
+                preserved = {key: copy.deepcopy(p.settings[key]) for key in (preserve_auto_settings or [])
+                             if key in p.settings}
                 apply_auto_cinematic(p)
+                if preserved:
+                    with p.lock:
+                        p.settings.update(preserved)
+                    p.save()
             run_plan(p, ev, script, extra, progress_scale=0.15)
             if ev.is_set():
                 raise Cancelled()
@@ -1939,6 +2427,10 @@ def assemble_film(p: Project, ev: threading.Event) -> None:
             trans.append(cinema.TRANSITIONS["Fade through black"])
             clips.append(end_clip)
             durs.append(float(s.get("end_card_len") or 5.0))
+    # Preserve the editable scene timeline.  Narration-paced exports below can
+    # split a scene into render-only beat segments, which must not shift the
+    # scene-to-clip mapping in the OTIO hand-off.
+    timeline_clips, timeline_durs, timeline_trans = list(clips), list(durs), list(trans)
     tdur = [t[1] for t in trans]
     starts = render.timeline(durs, tdur)
     total = render.total_length(durs, tdur)
@@ -2037,18 +2529,62 @@ def assemble_film(p: Project, ev: threading.Event) -> None:
         if user_music:
             music_wav = audio.build_music(work / "music.wav", total, music_mood, cues,
                                           seed=music_seed, user_music=user_music)
-        elif s.get("local_music_generator") == "acestep":
-            try:
-                music_wav = audio.generate_ace_music(
-                    work / "music.wav", total, music_mood,
-                    prompt=f"Instrumental {music_mood} score for {plan.title}: {plan.logline}",
-                    seed=music_seed,
-                )
-            except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
-                p.log(f"⚠️ ACE-Step unavailable; using the built-in score: {exc}")
-                music_wav = audio.build_music(work / "music.wav", total, music_mood, cues, seed=music_seed)
         else:
-            music_wav = audio.build_music(work / "music.wav", total, music_mood, cues, seed=music_seed)
+            identity = p.data.get("original_music") or {}
+            brief = dict(identity if identity else ai_music_director.create_music_brief(p))
+            brief["provider"] = "ACE-Step 1.5" if s.get("local_music_generator") == "acestep" else "built-in-procedural"
+            threshold = float(s.get("music_uniqueness_threshold", 0.82))
+            for attempt in range(1, 4):
+                if s.get("local_music_generator") == "acestep":
+                    try:
+                        music_wav = audio.generate_ace_music(
+                            work / f"music-{attempt}.wav", total, music_mood,
+                            prompt=brief["prompt"], seed=_music_seed(p.id, attempt),
+                        )
+                        provider = "ACE-Step 1.5"
+                        model = "ACE-Step 1.5"
+                    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+                        p.log(f"⚠️ ACE-Step unavailable; using the built-in score: {exc}")
+                        music_wav = audio.build_music(
+                            work / f"music-{attempt}.wav", total, music_mood, cues,
+                            seed=_music_seed(p.id, attempt),
+                        )
+                        provider = "built-in-procedural"
+                        model = "TubeForge harmonic-sequencer"
+                else:
+                    music_wav = audio.build_music(
+                        work / f"music-{attempt}.wav", total, music_mood, cues,
+                        seed=_music_seed(p.id, attempt),
+                    )
+                    provider = "built-in-procedural"
+                    model = "TubeForge harmonic-sequencer"
+                approved_track = ai_music_director.approve_track(
+                    p, brief, music_wav, provider=provider, model=model,
+                    threshold=threshold,
+                )
+                if approved_track["status"] == "approved":
+                    p.log(
+                        f"🎼 Original soundtrack approved · {brief['key']} · "
+                        f"{brief['tempo']} BPM · {provider}"
+                    )
+                    p.data["original_music"] = ai_music_director.save_music_identity(
+                        p, brief, ai_music_director.create_scene_arrangement(p, brief),
+                    )
+                    break
+                failed = [
+                    match["failed_checks"]
+                    for match in approved_track["uniqueness"].get("matches", [])
+                ]
+                p.log(
+                    f"⚠️ Soundtrack candidate {attempt} rejected; "
+                    f"similarity checks: {failed or ['configured threshold']}. Revising musical characteristics."
+                )
+                brief = ai_music_director.revise_brief_after_similarity(brief, attempt)
+            else:
+                raise RuntimeError(
+                    "Three original music candidates were rejected by the cross-project uniqueness database. "
+                    "No unapproved soundtrack was used."
+                )
     aligned_words = []
     if voice_wav:
         language = {"English": "en", "Hindi": "hi"}.get(s.get("language", "English"))
@@ -2123,6 +2659,13 @@ def assemble_film(p: Project, ev: threading.Event) -> None:
                 expanded_clips.extend(clips[n:])
                 expanded_durs.extend(durs[n:])
             clips, durs, trans = expanded_clips, expanded_durs, expanded_trans
+            if clips != timeline_clips:
+                # The first silent assembly predates word alignment. Rebuild it
+                # from the word-aligned beat segments so cuts are present in the
+                # final export rather than only in alignment.json/OTIO metadata.
+                p.log(f"🎞️ Applying {len(clips) - len(timeline_clips)} narration-paced visual cut(s)")
+                render.assemble_video(clips, durs, trans, silent, int(s["fps"]), work, size=(RW, RH),
+                                      should_cancel=ev.is_set)
             p.save(force=False)
     fx_wav = fx_tr.write(work / "fx.wav")
     master_mix = out_dir / "master_mix.wav"
@@ -2155,8 +2698,19 @@ def assemble_film(p: Project, ev: threading.Event) -> None:
         kinetic_ass = render.write_kinetic_ass(aligned_words, out_dir / f"{slug}.ass", FW, FH,
                                                str(s.get("caption_color", "#22D3EE")),
                                                str(s.get("caption_preset", "Hormozi Bounce")))
+    enhanced_video = silent
+    if s.get("advanced_enhancement_enabled", False):
+        preset = str(s.get("advanced_enhancement_preset", "Natural cinematic"))
+        enhancement = advanced_features.enhancement_filter(preset)
+        enhancement_result = render.apply_ffmpeg_enhancement(
+            silent, work / "enhanced.mp4", enhancement["ffmpeg_filter"], ev.is_set,
+        )
+        for warning in enhancement_result.get("warnings", []):
+            p.log(f"⚠️ {warning}")
+        enhanced_video = Path(enhancement_result["output"]) if enhancement_result["applied"] else silent
+        p.log(f"✨ Enhancement preset: {preset}")
     export_video, postprocess = render.vulkan_video_postprocess(
-        silent, work / "vulkan_cache", int(s["fps"]),
+        enhanced_video, work / "vulkan_cache", int(s["fps"]),
         upscale=bool(s.get("vulkan_upscale", False)),
         interpolation=str(s.get("frame_interpolation", "none")),
         should_cancel=ev.is_set,
@@ -2273,21 +2827,22 @@ def assemble_film(p: Project, ev: threading.Event) -> None:
         "id": scene.id,
         "title": scene.title,
         "chapter": scene.chapter,
-        "clip": str(clips[index]),
+        "clip": str(timeline_clips[index]),
     } for index, scene in enumerate(scenes)]
     otio_overlays = [{
         "text": scene.overlay_text if (index > 0 or s.get("title_card", True)) else "",
         "kind": scene.overlay_kind,
     } for index, scene in enumerate(scenes)]
-    if len(clips) > n:
-        otio_scenes.append({"id": "end-card", "title": "End Card", "chapter": "", "clip": str(clips[n])})
+    if len(timeline_clips) > n:
+        otio_scenes.append({"id": "end-card", "title": "End Card", "chapter": "",
+                            "clip": str(timeline_clips[n])})
         otio_overlays.append({})
     otio_path = otio_export.write_timeline(
         out_dir / f"{slug}.otio",
         name=plan.title or slug,
         scenes=otio_scenes,
-        durations=durs,
-        transitions=trans,
+        durations=timeline_durs,
+        transitions=timeline_trans,
         fps=float(s["fps"]),
         narration=out_dir / "narration_stem.wav",
         music_sfx=out_dir / "music_sfx_stem.wav",
@@ -2355,7 +2910,7 @@ def generate_character_ref(p: Project, name: str, log=None) -> str:
     W, H = (1024, 1024)
     bible = ensure_visual_bible(p)
     style_prefix = bible.get("stylePrefix") if bible.get("approved") else ""
-    prompt = (f"Character reference portrait of {ch.name}, {ch.look}. Front-facing, upper body, neutral background, "
+    prompt = (f"Character reference portrait of {ch.name}, {ch.visual_description()}. Front-facing, upper body, neutral background, "
               f"even soft lighting, sharp focus on face and costume. {style_prefix or cinema.style_prompt(p.settings['style'])}")
     d = p.dir / "characters"
     d.mkdir(parents=True, exist_ok=True)
@@ -2371,6 +2926,52 @@ def generate_character_ref(p: Project, name: str, log=None) -> str:
             entry["referenceImagePath"] = str(out)
     p.save()
     return str(out)
+
+
+def generate_bible_reference(p: Project, kind: str, entity_id: str, log=None) -> str:
+    """Generate an environment or prop reference through the project's configured image engine."""
+    plan = p.plan
+    if plan is None or kind not in {"environment", "object"}:
+        raise ValueError("Choose an Environment or Object Bible entry to generate a reference for.")
+    entries = plan.environments if kind == "environment" else plan.objects
+    item = next((entry for entry in entries if entry.id == entity_id), None)
+    if item is None:
+        raise ValueError(f"The selected {kind} entry no longer exists.")
+    description = item.visual_description() if kind == "environment" else item.description
+    if not description.strip():
+        raise ValueError(f"Add a visual description to this {kind} before generating its reference.")
+    bible = ensure_visual_bible(p)
+    fingerprint = _fp(kind, item.id, description, bible.get("stylePrefix", ""),
+                      p.settings.get("style", ""), p.settings.get("image_engine", "auto"))
+    directory = p.dir / "visual_bible" / f"{kind}s"
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / f"{item.id}_{fingerprint}.jpg"
+    if target.is_file():
+        result_path = target
+    else:
+        prompt = (
+            f"{kind.title()} continuity reference sheet for {item.name}. {description}. "
+            "Show one coherent location or one isolated story prop only, clear defining visual details, "
+            "neutral readable composition, no text or labels. "
+            f"{bible.get('stylePrefix') or cinema.style_prompt(p.settings.get('style', 'Hollywood Blockbuster'))}"
+        )
+        engine = p.settings.get("image_engine", "auto")
+        engine_info = images.ENGINES.get(engine)
+        master = bible.get("masterReferencePath", "")
+        refs = [Path(master)] if engine_info and engine_info.refs and master and Path(master).is_file() else []
+        seed = (int(bible.get("seedBase", 0)) + int(hashlib.sha256(item.id.encode()).hexdigest()[:8], 16)) \
+            % (2 ** 31 - 1) or 1
+        result = images.generate_image(
+            prompt, target, 1024, 1024, seed=seed, engine=engine,
+            refs=refs, negative=bible.get("globalNegativePrompt", ""),
+            allow_paid=bool(p.settings.get("allow_paid", False)), allow_stock=False,
+            openrouter_model=p.settings.get("openrouter_image_model", ""), log=log,
+        )
+        result_path = Path(result.path)
+    item.reference_images = list(dict.fromkeys([*item.reference_images, str(result_path)]))
+    p.set_plan(plan)
+    p.save()
+    return str(result_path)
 
 
 def generate_visual_bible(p: Project, log: Optional[Callable[[str], None]] = None, regenerate: bool = False) -> Dict[str, Any]:
@@ -2420,8 +3021,9 @@ def generate_visual_bible(p: Project, log: Optional[Callable[[str], None]] = Non
     for index, character in enumerate(plan.characters):
         entry = next((item for item in bible["characters"] if item.get("name") == character.name), None)
         if entry is None:
-            entry = {"id": hashlib.sha256(character.name.lower().encode("utf-8")).hexdigest()[:12],
-                     "name": character.name, "description": character.look, "referenceImagePath": ""}
+            entry = {"id": character.id or hashlib.sha256(character.name.lower().encode("utf-8")).hexdigest()[:12],
+                     "name": character.name, "description": character.visual_description(),
+                     "referenceImagePath": ""}
             bible["characters"].append(entry)
         if entry.get("referenceImagePath") and Path(entry["referenceImagePath"]).is_file() and not regenerate:
             continue
@@ -2430,14 +3032,14 @@ def generate_visual_bible(p: Project, log: Optional[Callable[[str], None]] = Non
         if log:
             log(f"🎭 Generating Visual Bible character sheet: {character.name}")
         result = images.generate_image(
-            f"Character reference sheet for {character.name}. {character.look}. Show one character only, "
+            f"Character reference sheet for {character.name}. {character.visual_description()}. Show one character only, "
             "front-facing full figure with a clear face and costume, plain neutral background, no text, no labels. "
             f"{bible['stylePrefix']}",
             out, 1024, 1024, seed=seed, engine=refs_engine,
             refs=[Path(bible["masterReferencePath"])],
             negative=bible["globalNegativePrompt"], allow_paid=p.settings.get("allow_paid", False),
             allow_stock=False, openrouter_model=p.settings.get("openrouter_image_model", ""), log=log)
-        entry.update(description=character.look, referenceImagePath=str(result.path))
+        entry.update(description=character.visual_description(), referenceImagePath=str(result.path))
         p.settings.setdefault("char_refs", {})[character.name] = str(result.path)
         p.save()
     bible["generatedAt"] = _now()

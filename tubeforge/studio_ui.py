@@ -17,7 +17,7 @@ import streamlit.components.v1 as components
 import base64
 import io
 import re
-from . import alignment, audio, batch_queue, broll_vault, cache, cinema, comfyui_bridge, config, http, images, jobs, llm, mla_dubbing, planner, procedural, render, thumbnail_lab, timeline_qa, tts, video
+from . import advanced_features, ai_music_director, alignment, audio, batch_queue, broll_vault, cache, cinema, comfyui_bridge, config, filmmaking, http, images, jobs, llm, mla_dubbing, planner, procedural, render, thumbnail_lab, timeline_qa, tts, video, video_generation
 from . import youtube_upload
 
 _timeline_scrubber = components.declare_component(
@@ -95,6 +95,20 @@ DURATION_PRESETS = [
     ("📽️ 5 Minutes (300s Mini-Doc)", 300.0, 26),
     ("⚙️ Custom Duration", -1.0, 12),
 ]
+CINEMATIC_VIDEO_PRESETS = {
+    "Hollywood cinematic": ("Hollywood Blockbuster", "anamorphic highlights, rich contrast"),
+    "Documentary": ("Documentary", "natural colour, observational realism"),
+    "Nature documentary": ("Nature Documentary", "earthy greens, luminous natural detail"),
+    "Realistic action": ("Hyper-Realistic", "crisp motion, restrained natural grade"),
+    "Thriller": ("Film Noir", "cool shadows, selective highlights"),
+    "Science fiction": ("Sci-Fi Cyberpunk", "cyan and magenta practical light"),
+    "Historical drama": ("Historical Epic", "restrained period palette, painterly light"),
+    "Fantasy": ("Epic Fantasy", "deep greens, warm golden highlights"),
+    "Horror": ("Horror", "desaturated shadows, low-key contrast"),
+    "Commercial": ("Luxury Commercial", "clean highlights, polished product colour"),
+    "Anime": ("Anime", "expressive cel shading, vivid controlled palette"),
+    "Photorealistic storytelling": ("Hyper-Realistic", "true-to-life colour and texture"),
+}
 BRAND_POSITIONS = ["Top-Right", "Top-Left", "Bottom-Right", "Bottom-Left", "None (Off)"]
 
 
@@ -246,8 +260,23 @@ def _visual_qa_panel(p: jobs.Project) -> None:
     status = qa.get("status", "review")
     st.markdown(f"**Local visual QA: {'✅ Passed' if status == 'passed' else '⚠️ Review recommended'}** "
                 f"({qa.get('checked_scenes', 0)} stills checked)")
+    if qa.get("scope"):
+        st.caption(
+            f"{qa['scope']}. Confidence: {float(qa.get('confidence', 0.0)):.0%}; "
+            "warnings support human review and are not definitive."
+        )
     for issue in qa.get("issues", []):
         st.warning(issue)
+    if qa.get("video_checks"):
+        with st.expander(f"Sampled video QA · {len(qa['video_checks'])} clip(s)"):
+            for check in qa["video_checks"]:
+                st.markdown(
+                    f"**{check['scene']}** · {check.get('status', 'review')} · "
+                    f"confidence {float(check.get('confidence', 0.0)):.0%}"
+                )
+                st.json(check.get("checks", {}))
+                if check.get("note"):
+                    st.caption(check["note"])
     if not qa.get("issues"):
         st.caption("No low-detail, near-duplicate, or missing recurring-character reference warnings were found.")
 
@@ -549,6 +578,82 @@ def page_create() -> None:
     p = _project()
     running = _running(p)
     saved_bp = config.load_brand_prefs()
+
+    st.markdown("# Create a video")
+    st.caption("Start with a topic. TubeForge will plan the story, visuals, narration, soundtrack and export.")
+    with st.container(border=True):
+        beginner_idea_key = f"tf_beginner_idea_{_pid() or 'new'}"
+        if beginner_idea_key not in st.session_state:
+            st.session_state[beginner_idea_key] = p.data["idea"] if p else ""
+        beginner_topic = st.text_area(
+            "What is your video about?",
+            placeholder="For example: How the first cities changed human history",
+            height=85, key=beginner_idea_key, disabled=running,
+        )
+        quick_a, quick_b, quick_c = st.columns(3)
+        video_kind = quick_a.selectbox(
+            "Video type", ["Cinematic documentary", "Storytelling", "Educational", "Movie trailer", "YouTube Short"],
+            key="tf_beginner_kind", disabled=running,
+        )
+        target_label = quick_b.selectbox(
+            "Length", ["30 seconds", "1 minute", "2 minutes", "3 minutes", "5 minutes"],
+            index=2, key="tf_beginner_length", disabled=running,
+        )
+        language = quick_c.selectbox(
+            "Language", list(tts.EDGE_VOICES), key="tf_beginner_language", disabled=running,
+        )
+        if st.button("🎬 CREATE MY CINEMATIC VIDEO", type="primary",
+                     disabled=running or not beginner_topic.strip(), key="tf_beginner_create"):
+            duration = {"30 seconds": 30, "1 minute": 60, "2 minutes": 120,
+                        "3 minutes": 180, "5 minutes": 300}[target_label]
+            short = video_kind == "YouTube Short"
+            style = ("Documentary" if video_kind in ("Cinematic documentary", "Educational") else
+                     "Hollywood Blockbuster")
+            aspect = "9:16 Vertical (Shorts/Reels/TikTok)" if short else "16:9 Landscape (YouTube)"
+            count = max(3, min(50, round(duration / (4.0 if short else 7.0))))
+            voice_engine = "kokoro" if language == "English" else (
+                "sarvam" if language == "Hindi" and config.sarvam_key() else "edge"
+            )
+            voice_options = tts.voice_options(language, voice_engine)
+            project = jobs.create_project(beginner_topic.strip(), {
+                "style": style, "scene_count": count, "scene_duration": duration / count,
+                "target_duration": duration, "aspect": aspect, "language": language,
+                "voice_engine": voice_engine, "voice": voice_options[0][0] if voice_options else "",
+                "default_source": "original_motion", "image_engine": "auto",
+                "allow_paid": False, "allow_stock": False, "allow_paid_video": False,
+                "shorts_teaser": not short, "video_kind": video_kind,
+                "tone": {"Cinematic documentary": "cinematic, factual, immersive",
+                         "Storytelling": "emotional, character-led, dramatic",
+                         "Educational": "clear, engaging, accurate, easy to follow",
+                         "Movie trailer": "high-stakes, suspenseful, escalating trailer beats",
+                         "YouTube Short": "immediate hook, fast-paced, concise, vertical-first"}[video_kind],
+            })
+            director_notes = (
+                f"Production format: {video_kind}. Keep the story, scene choices, pacing and edit appropriate to this format. "
+                f"Target runtime is {duration} seconds. For a YouTube Short, use a vertical-first composition and an immediate hook."
+            )
+            started = jobs.MANAGER.start_full(
+                project, extra=director_notes, auto_settings=True,
+                preserve_auto_settings=["style", "aspect", "target_duration", "scene_count", "scene_duration",
+                                        "language", "voice_engine", "voice", "video_kind", "tone"],
+            )
+            if not started:
+                st.error("A job is already running for this project. Open its Render page to check progress.")
+                return
+            st.session_state["tf_pid"] = project.id
+            st.session_state[f"tf_was_running_{project.id}"] = True
+            st.session_state["tf_nav_next"] = "🚀 Render & Export"
+            st.rerun()
+    with st.expander("Professional creation controls", expanded=False):
+        st.caption("Open the detailed story, duration, branding, format and direction controls.")
+        if st.button("Open professional controls", key="tf_open_professional_create"):
+            st.session_state["tf_show_professional_create"] = True
+            st.rerun()
+    if not st.session_state.get("tf_show_professional_create", False):
+        return
+    if st.button("← Back to simple creation", key="tf_back_beginner_create"):
+        st.session_state["tf_show_professional_create"] = False
+        st.rerun()
 
     st.markdown("#### 1 · Your Idea & Story")
     idea_key = f"tf_idea_{_pid()}"
@@ -960,6 +1065,19 @@ def page_story() -> None:
                     name = n1.text_input("Name", ch.name)
                     role = n2.text_input("Role", ch.role)
                     look = st.text_area("Visual look (reused in every prompt)", ch.look, height=80)
+                    physical = st.columns(2)
+                    age_range = physical[0].text_input("Age range", ch.age_range)
+                    face = physical[1].text_input("Face description", ch.face)
+                    physical = st.columns(2)
+                    hair = physical[0].text_input("Hair style and colour", ch.hair)
+                    eye_colour = physical[1].text_input("Eye colour", ch.eye_colour)
+                    physical = st.columns(2)
+                    body_proportions = physical[0].text_input("Body proportions", ch.body_proportions)
+                    distinctive_features = physical[1].text_input(
+                        "Distinctive features", ch.distinctive_features
+                    )
+                    clothing = st.text_input("Wardrobe / clothing continuity", ch.clothing)
+                    accessories = st.text_input("Accessories", ch.accessories)
                     pers = st.text_input("Personality", ch.personality)
                     cv = p.settings.get("character_voices", {}).get(ch.name, "")
                     opts = [""] + [v for v, _ in voices]
@@ -968,6 +1086,9 @@ def page_story() -> None:
                     if st.form_submit_button("💾 Save character", disabled=running):
                         old = ch.name
                         ch.name, ch.role, ch.look, ch.personality = name, role, look, pers
+                        ch.age_range, ch.face, ch.hair, ch.eye_colour = age_range, face, hair, eye_colour
+                        ch.body_proportions, ch.clothing = body_proportions, clothing
+                        ch.accessories, ch.distinctive_features = accessories, distinctive_features
                         if old != name:
                             for sc in plan.scenes:
                                 sc.characters = [name if x == old else x for x in sc.characters]
@@ -981,25 +1102,215 @@ def page_story() -> None:
                         p.save()
                         _flash(f"Character {name} saved")
                         st.rerun()
+    with st.expander("🎭 Performance animation & lip-sync", expanded=False):
+        selected_character = st.selectbox(
+            "Character", [ch.name for ch in plan.characters] if plan.characters else [],
+            key=f"tf_{p.id}_performance_character",
+        )
+        performance_upload = st.file_uploader(
+            "Authorized performance reference",
+            type=["mp4", "mov", "mkv", "wav", "mp3", "png", "jpg", "jpeg"],
+            key=f"tf_{p.id}_performance_upload",
+        )
+        consent = st.toggle(
+            "I have consent to use this real-person performance",
+            value=bool(p.settings.get("advanced_performance_consent", False)),
+            key=f"tf_{p.id}_performance_consent",
+        )
+        if st.button("Create performance plan", key=f"tf_{p.id}_performance_plan"):
+            if not performance_upload:
+                st.warning("Upload an authorized performance reference first.")
+            else:
+                try:
+                    performance_path = _save_upload(
+                        p, performance_upload, "performance",
+                        f"{int(time.time())}_{performance_upload.name}",
+                    )
+                    character = next(
+                        (ch.model_dump() for ch in plan.characters if ch.name == selected_character),
+                        {"name": selected_character},
+                    )
+                    plan_result = advanced_features.performance_animation_plan(
+                        character,
+                        {"path": performance_path, "real_person": consent},
+                        consent_acknowledged=consent,
+                    )
+                    p.data.setdefault("performance_plans", []).append(plan_result)
+                    p.save()
+                    st.success("Performance plan created. Actual transfer depends on the installed workflow.")
+                    st.json(plan_result)
+                except (ValueError, RuntimeError) as exc:
+                    st.error(str(exc))
     if st.button("➕ Add character", disabled=running):
         plan.characters.append(planner.Character(name=f"Character {len(plan.characters) + 1}"))
         p.set_plan(plan)
         p.save()
         st.rerun()
-    if plan.environments:
-        st.markdown("#### 🏙️ Environments")
-        with st.form(f"tf_{p.id}_envs_{rev}"):
-            new_env = []
-            for ei, e in enumerate(plan.environments):
-                c1, c2 = st.columns([1, 3])
-                new_env.append((c1.text_input("Name", e.name, key=f"en_{ei}"), c2.text_area("Look", e.look, height=68,
-                                                                                            key=f"el_{ei}")))
-            if st.form_submit_button("💾 Save environments", disabled=running):
-                plan.environments = [planner.Environment(name=a, look=b) for a, b in new_env if a.strip()]
-                p.set_plan(plan)
-                p.save()
-                _flash("Environments saved")
-                st.rerun()
+    st.markdown("#### 🏙️ Environment Bible")
+    if st.button("➕ Add location", key=f"tf_{p.id}_add_environment", disabled=running):
+        plan.environments.append(planner.Environment(name=f"Location {len(plan.environments) + 1}"))
+        p.set_plan(plan)
+        p.save()
+        st.rerun()
+    with st.form(f"tf_{p.id}_envs_{rev}"):
+        environment_edits = []
+        for ei, environment in enumerate(plan.environments):
+            st.markdown(f"**{environment.name or f'Location {ei + 1}'}**")
+            fields = st.columns(2)
+            name = fields[0].text_input("Location name", environment.name, key=f"tf_{p.id}_env_name_{environment.id}_{rev}")
+            architecture = fields[1].text_input(
+                "Architecture", environment.architecture, key=f"tf_{p.id}_env_arch_{environment.id}_{rev}"
+            )
+            layout = st.text_input("Layout / geography", environment.layout,
+                                   key=f"tf_{p.id}_env_layout_{environment.id}_{rev}")
+            look = st.text_area("Location visual description", environment.look, height=60,
+                                key=f"tf_{p.id}_env_look_{environment.id}_{rev}")
+            fields = st.columns(3)
+            palette = fields[0].text_input("Palette", environment.palette, key=f"tf_{p.id}_env_palette_{environment.id}_{rev}")
+            weather = fields[1].text_input("Typical weather", environment.weather, key=f"tf_{p.id}_env_weather_{environment.id}_{rev}")
+            time_of_day = fields[2].text_input("Typical time of day", environment.time_of_day,
+                                               key=f"tf_{p.id}_env_time_{environment.id}_{rev}")
+            lighting = st.text_input("Lighting direction / signature", environment.lighting,
+                                     key=f"tf_{p.id}_env_light_{environment.id}_{rev}")
+            background = st.text_input(
+                "Fixed background landmarks (comma-separated)",
+                ", ".join(environment.background_elements),
+                key=f"tf_{p.id}_env_background_{environment.id}_{rev}",
+            )
+            props = st.text_input(
+                "Regular location props (comma-separated)", ", ".join(environment.props),
+                key=f"tf_{p.id}_env_props_{environment.id}_{rev}",
+            )
+            uploads = st.file_uploader(
+                "Location reference images", type=["png", "jpg", "jpeg", "webp"],
+                accept_multiple_files=True, key=f"tf_{p.id}_env_refs_{environment.id}_{rev}",
+            )
+            environment_edits.append({
+                "item": environment, "name": name, "architecture": architecture, "layout": layout,
+                "look": look, "palette": palette, "weather": weather, "time_of_day": time_of_day,
+                "lighting": lighting, "background": background, "props": props, "uploads": uploads,
+            })
+        if st.form_submit_button("💾 Save Environment Bible", disabled=running):
+            for edit in environment_edits:
+                environment = edit["item"]
+                old_name = environment.name
+                environment.name = edit["name"].strip()
+                if old_name and old_name != environment.name:
+                    for scene in plan.scenes:
+                        if scene.environment.casefold() == old_name.casefold():
+                            scene.environment = environment.name
+                environment.architecture = edit["architecture"]
+                environment.layout = edit["layout"]
+                environment.look = edit["look"]
+                environment.palette = edit["palette"]
+                environment.weather = edit["weather"]
+                environment.time_of_day = edit["time_of_day"]
+                environment.lighting = edit["lighting"]
+                environment.background_elements = [x.strip() for x in edit["background"].split(",") if x.strip()]
+                environment.props = [x.strip() for x in edit["props"].split(",") if x.strip()]
+                saved_refs = [
+                    _save_upload(p, upload, "environments", f"{environment.id}_{int(time.time() * 1000)}_{index}")
+                    for index, upload in enumerate(edit["uploads"] or [])
+                ]
+                environment.reference_images = list(dict.fromkeys(
+                    [*environment.reference_images, *saved_refs]
+                ))
+            p.set_plan(plan)
+            p.save()
+            _flash("Environment Bible saved")
+            st.rerun()
+    for environment in plan.environments:
+        with st.container(border=True):
+            st.caption(
+                f"{environment.name or 'Location'} · "
+                f"{len([path for path in environment.reference_images if path and Path(path).is_file()])} reference(s)"
+            )
+            approve_image = st.checkbox(
+                "I approve one reference-image generation request",
+                key=f"tf_{p.id}_env_ref_approve_{environment.id}",
+                disabled=running or not environment.visual_description().strip(),
+            )
+            if st.button(
+                f"Generate reference for {environment.name or 'location'}",
+                key=f"tf_{p.id}_env_ref_generate_{environment.id}",
+                disabled=running or not approve_image or not environment.visual_description().strip(),
+            ):
+                if jobs.MANAGER.start_task(
+                    p, "environment_reference",
+                    lambda project, _event, entity_id=environment.id:
+                    jobs.generate_bible_reference(project, "environment", entity_id, project.log),
+                ):
+                    st.session_state[f"tf_was_running_{p.id}"] = True
+                    st.rerun()
+                st.warning("Another job is already running for this project.")
+
+    st.markdown("#### 🧳 Object Bible")
+    if st.button("➕ Add recurring object", key=f"tf_{p.id}_add_object", disabled=running):
+        plan.objects.append(planner.StoryObject(name=f"Object {len(plan.objects) + 1}"))
+        p.set_plan(plan)
+        p.save()
+        st.rerun()
+    with st.form(f"tf_{p.id}_objects_{rev}"):
+        object_edits = []
+        for oi, item in enumerate(plan.objects):
+            fields = st.columns([1, 2])
+            name = fields[0].text_input("Prop / object name", item.name, key=f"tf_{p.id}_obj_name_{item.id}_{rev}")
+            description = fields[1].text_input(
+                "Stable appearance and story significance", item.description,
+                key=f"tf_{p.id}_obj_description_{item.id}_{rev}",
+            )
+            uploads = st.file_uploader(
+                "Prop reference images", type=["png", "jpg", "jpeg", "webp"],
+                accept_multiple_files=True, key=f"tf_{p.id}_obj_refs_{item.id}_{rev}",
+            )
+            object_edits.append({"item": item, "name": name, "description": description, "uploads": uploads})
+        if st.form_submit_button("💾 Save Object Bible", disabled=running):
+            for edit in object_edits:
+                item = edit["item"]
+                old_name = item.name
+                item.name = edit["name"].strip()
+                if old_name and old_name != item.name:
+                    for scene in plan.scenes:
+                        scene.objects = [
+                            item.name if name.casefold() == old_name.casefold() else name
+                            for name in scene.objects
+                        ]
+                item.description = edit["description"]
+                saved_refs = [
+                    _save_upload(p, upload, "objects", f"{item.id}_{int(time.time() * 1000)}_{index}")
+                    for index, upload in enumerate(edit["uploads"] or [])
+                ]
+                item.reference_images = list(dict.fromkeys([*item.reference_images, *saved_refs]))
+                item.scenes = [scene.id for scene in plan.scenes
+                               if any(name.casefold() == item.name.casefold() for name in scene.objects)]
+            p.set_plan(plan)
+            p.save()
+            _flash("Object Bible saved")
+            st.rerun()
+    for item in plan.objects:
+        with st.container(border=True):
+            st.caption(
+                f"{item.name or 'Object'} · "
+                f"{len([path for path in item.reference_images if path and Path(path).is_file()])} reference(s)"
+            )
+            approve_image = st.checkbox(
+                "I approve one reference-image generation request",
+                key=f"tf_{p.id}_obj_ref_approve_{item.id}",
+                disabled=running or not item.description.strip(),
+            )
+            if st.button(
+                f"Generate reference for {item.name or 'object'}",
+                key=f"tf_{p.id}_obj_ref_generate_{item.id}",
+                disabled=running or not approve_image or not item.description.strip(),
+            ):
+                if jobs.MANAGER.start_task(
+                    p, "object_reference",
+                    lambda project, _event, entity_id=item.id:
+                    jobs.generate_bible_reference(project, "object", entity_id, project.log),
+                ):
+                    st.session_state[f"tf_was_running_{p.id}"] = True
+                    st.rerun()
+                st.warning("Another job is already running for this project.")
 
 
 def _scene_editor(p: jobs.Project, plan: planner.CinematicPlan, i: int, running: bool) -> None:
@@ -1080,6 +1391,28 @@ def _scene_editor(p: jobs.Project, plan: planner.CinematicPlan, i: int, running:
                                       format_func=lambda k: SOURCES[k])
                 duration = c3.number_input("Min sec", 2.0, 30.0, float(sc.duration), 0.5)
                 chapter = st.text_input("Chapter", sc.chapter or "Chapter 1", max_chars=80)
+                purpose = st.text_input("Story purpose of this shot", sc.purpose, max_chars=240)
+                character_names = [item.name for item in plan.characters if item.name]
+                selected_characters = st.multiselect(
+                    "Characters in shot", character_names,
+                    default=[name for name in sc.characters if name in character_names],
+                    key=f"tf_{p.id}_scene_characters_{sc.id}_{rev}",
+                )
+                environment_names = [item.name for item in plan.environments if item.name]
+                environment_options = [""] + environment_names
+                environment_index = environment_options.index(
+                    next((name for name in environment_names if name.casefold() == sc.environment.casefold()), "")
+                )
+                environment = st.selectbox(
+                    "Environment Bible location", environment_options, index=environment_index,
+                    key=f"tf_{p.id}_scene_environment_{sc.id}_{rev}",
+                )
+                object_names = [item.name for item in plan.objects if item.name]
+                selected_objects = st.multiselect(
+                    "Important recurring props", object_names,
+                    default=[name for name in sc.objects if name in object_names],
+                    key=f"tf_{p.id}_scene_objects_{sc.id}_{rev}",
+                )
                 narration = st.text_area("Narration (voice-over)", sc.narration, height=90)
                 dialogue = st.text_area("Dialogue (one line per speaker: `Name: line`)",
                                         "\n".join(f"{d.speaker}: {d.line}" for d in sc.dialogue), height=60)
@@ -1177,6 +1510,42 @@ def _scene_editor(p: jobs.Project, plan: planner.CinematicPlan, i: int, running:
                 shot = g2.selectbox("Shot", cinema.SHOT_TYPES, index=cinema.SHOT_TYPES.index(sc.shot_type))
                 angle = g3.selectbox("Angle", cinema.CAMERA_ANGLES, index=cinema.CAMERA_ANGLES.index(sc.camera_angle))
                 light = g4.selectbox("Lighting", cinema.LIGHTING, index=cinema.LIGHTING.index(sc.lighting))
+                shot_row1 = st.columns(3)
+                camera_position = shot_row1[0].text_input(
+                    "Camera position", sc.camera_position, placeholder="e.g. behind subject, screen left"
+                )
+                depth_of_field = shot_row1[1].text_input(
+                    "Depth of field", sc.depth_of_field, placeholder="e.g. shallow focus on eyes"
+                )
+                generation_method = shot_row1[2].text_input(
+                    "Generation method", sc.generation_method, placeholder="e.g. local Wan image-to-video"
+                )
+                shot_row2 = st.columns(2)
+                background_activity = shot_row2[0].text_input(
+                    "Background activity", sc.background_activity
+                )
+                movement_direction = shot_row2[1].text_input(
+                    "Movement / screen direction", sc.movement_direction
+                )
+                shot_row3 = st.columns(2)
+                opening_frame = shot_row3[0].text_area(
+                    "Opening-frame description", sc.opening_frame, height=58
+                )
+                ending_frame = shot_row3[1].text_area(
+                    "Ending-frame description", sc.ending_frame, height=58
+                )
+                reference_options = [
+                    *[f"character:{name}" for name in character_names],
+                    *[f"environment:{name}" for name in environment_names],
+                    *[f"object:{name}" for name in object_names],
+                    "style", "composition", "previous_scene_final_frame",
+                ]
+                required_references = st.multiselect(
+                    "Required continuity references",
+                    reference_options,
+                    default=[item for item in sc.required_references if item in reference_options],
+                    key=f"tf_{p.id}_scene_refs_{sc.id}_{rev}",
+                )
                 h1, h2, h3, h4 = st.columns(4)
                 atmo = h1.selectbox("Atmosphere", list(cinema.ATMOSPHERES), index=list(cinema.ATMOSPHERES).index(sc.atmosphere),
                                     format_func=lambda k: cinema.ATMOSPHERES[k])
@@ -1315,6 +1684,18 @@ def _scene_editor(p: jobs.Project, plan: planner.CinematicPlan, i: int, running:
                 st.session_state["tf_open_scene"] = sc.id
                 sc.title, sc.source, sc.duration, sc.narration = title, source, float(duration), narration
                 sc.chapter = chapter.strip() or "Chapter 1"
+                sc.purpose = purpose
+                sc.characters = selected_characters
+                sc.environment = environment
+                sc.objects = selected_objects
+                sc.camera_position = camera_position
+                sc.depth_of_field = depth_of_field
+                sc.generation_method = generation_method
+                sc.background_activity = background_activity
+                sc.movement_direction = movement_direction
+                sc.opening_frame = opening_frame
+                sc.ending_frame = ending_frame
+                sc.required_references = required_references
                 sc.dialogue = planner.Scene(dialogue=dialogue).dialogue
                 sc.image_prompt, sc.negative_prompt, sc.stock_query, sc.video_prompt = image_prompt, negative, stock_q, video_prompt
                 sc.video_source, sc.motion_preset = video_source, motion_preset
@@ -1419,6 +1800,7 @@ def _scene_editor(p: jobs.Project, plan: planner.CinematicPlan, i: int, running:
                            width="stretch") and len(plan.scenes) > 1:
                 plan.scenes.pop(i)
                 p.set_plan(plan); p.save(); st.rerun()  # noqa: E702
+            _video_generation_panel(p, sc, running)
 
 
 def _visual_bible_panel(p: jobs.Project, running: bool) -> None:
@@ -1587,6 +1969,539 @@ def _style_reference_panel(p: jobs.Project, running: bool) -> None:
                 st.error(f"Style extraction failed: {exc}")
 
 
+def _video_generation_panel(p: jobs.Project, scene: planner.Scene, running: bool) -> None:
+    state = p.state(scene.id)
+    with st.expander("🎥 AI video generation · candidates & versions", expanded=False):
+        manager = video_generation.VideoGenerationManager()
+        discovered = manager.discover(p.settings, allow_network=False)
+        if st.button(
+            "Refresh hosted video model capabilities",
+            key=f"tf_{p.id}_{scene.id}_video_refresh_models",
+            disabled=running,
+            help="Refreshes OpenRouter's public video-model catalogue; it does not submit a generation request.",
+        ):
+            def refresh_video_models(project, _event):
+                models = video.video_models(force=True)
+                project.log(f"Video model catalogue refreshed: {len(models)} compatible model entries.")
+                if not models:
+                    raise video.VideoGenError("No compatible hosted video models were returned.")
+
+            if jobs.MANAGER.start_task(p, "video_model_discovery", refresh_video_models):
+                st.session_state[f"tf_was_running_{p.id}"] = True
+                st.rerun()
+            st.warning("Another background job is already running for this project.")
+        st.caption("After discovery, choose a model ID in Render & Export → Paid / hosted video controls.")
+        mode = st.selectbox(
+            "Generation mode",
+            list(video_generation.GenerationMode),
+            format_func=lambda value: value.value.replace("_", " ").title(),
+            key=f"tf_{p.id}_{scene.id}_video_mode",
+            disabled=running,
+        )
+        preset = st.selectbox(
+            "Cinematic prompt preset",
+            list(CINEMATIC_VIDEO_PRESETS),
+            key=f"tf_{p.id}_{scene.id}_video_preset",
+            disabled=running,
+        )
+        style_name, palette = CINEMATIC_VIDEO_PRESETS[preset]
+        base_prompt = st.text_area(
+            "Scene and motion prompt",
+            value=" ".join(filter(None, (
+                scene.video_prompt or scene.image_prompt or scene.title,
+                f"Subject: {scene.subject}." if scene.subject else "",
+                f"Action: {scene.action}." if scene.action else "",
+                f"Environment: {scene.environment}." if scene.environment else "",
+            ))),
+            height=82,
+            key=f"tf_{p.id}_{scene.id}_video_prompt",
+            disabled=running,
+        )
+        negative = st.text_input(
+            "Negative prompt",
+            value=scene.negative_prompt or str(p.settings.get("negative_global", "")),
+            key=f"tf_{p.id}_{scene.id}_video_negative",
+            disabled=running,
+        )
+        row1 = st.columns(4)
+        aspect_options = ["16:9", "9:16", "1:1", "21:9", "4:5"]
+        project_width, project_height = cinema.normalize_aspect(str(p.settings.get("aspect", "16:9")))
+        project_aspect = f"{project_width}:{project_height}"
+        if project_aspect not in aspect_options:
+            project_aspect = "16:9"
+        duration = row1[0].number_input(
+            "Duration (seconds)", min_value=1.0, max_value=60.0, step=0.5,
+            value=float(min(60.0, max(1.0, scene.duration or 5.0))),
+            key=f"tf_{p.id}_{scene.id}_video_duration", disabled=running,
+        )
+        resolution = row1[1].selectbox(
+            "Resolution", ["360p", "480p", "720p", "768p", "1080p", "2K", "4K"],
+            index=["360p", "480p", "720p", "768p", "1080p", "2K", "4K"].index(
+                p.settings.get("ai_video_res", "720p")
+                if p.settings.get("ai_video_res", "720p") in
+                ["360p", "480p", "720p", "768p", "1080p", "2K", "4K"] else "720p"
+            ),
+            key=f"tf_{p.id}_{scene.id}_video_resolution", disabled=running,
+        )
+        aspect = row1[2].selectbox(
+            "Aspect ratio", aspect_options,
+            index=aspect_options.index(project_aspect),
+            key=f"tf_{p.id}_{scene.id}_video_aspect", disabled=running,
+        )
+        fps = row1[3].selectbox(
+            "Frame rate", [24, 30, 60], index=0,
+            key=f"tf_{p.id}_{scene.id}_video_fps", disabled=running,
+        )
+        row2 = st.columns(4)
+        camera = row2[0].selectbox(
+            "Camera movement", list(cinema.CAMERA_MOVES), index=list(cinema.CAMERA_MOVES).index(
+                scene.camera_move if scene.camera_move in cinema.CAMERA_MOVES else "Static (locked off)"
+            ), key=f"tf_{p.id}_{scene.id}_video_camera", disabled=running,
+        )
+        shot = row2[1].selectbox(
+            "Shot size", cinema.SHOT_TYPES,
+            index=cinema.SHOT_TYPES.index(scene.shot_type if scene.shot_type in cinema.SHOT_TYPES else "Wide establishing"),
+            key=f"tf_{p.id}_{scene.id}_video_shot", disabled=running,
+        )
+        angle = row2[2].selectbox(
+            "Camera angle", cinema.CAMERA_ANGLES,
+            index=cinema.CAMERA_ANGLES.index(scene.camera_angle if scene.camera_angle in cinema.CAMERA_ANGLES else "Eye level"),
+            key=f"tf_{p.id}_{scene.id}_video_angle", disabled=running,
+        )
+        lens = row2[3].text_input(
+            "Lens characteristics", value=scene.lens or "35mm cinematic lens",
+            key=f"tf_{p.id}_{scene.id}_video_lens", disabled=running,
+        )
+        row3 = st.columns(4)
+        lighting = row3[0].selectbox(
+            "Lighting", cinema.LIGHTING,
+            index=cinema.LIGHTING.index(scene.lighting if scene.lighting in cinema.LIGHTING else "Golden hour"),
+            key=f"tf_{p.id}_{scene.id}_video_lighting", disabled=running,
+        )
+        weather = row3[1].text_input(
+            "Weather", value="", placeholder="e.g. fine rain, drifting snow",
+            key=f"tf_{p.id}_{scene.id}_video_weather", disabled=running,
+        )
+        time_of_day = row3[2].text_input(
+            "Time of day", value="", placeholder="e.g. blue hour",
+            key=f"tf_{p.id}_{scene.id}_video_time", disabled=running,
+        )
+        intensity = row3[3].slider(
+            "Motion intensity", 0.0, 1.0, 0.5, 0.05,
+            key=f"tf_{p.id}_{scene.id}_video_intensity", disabled=running,
+        )
+        row4 = st.columns(3)
+        environment_motion = row4[0].text_input(
+            "Environment motion", value="", placeholder="e.g. wind moves leaves",
+            key=f"tf_{p.id}_{scene.id}_video_environment", disabled=running,
+        )
+        seed_text = row4[1].text_input(
+            "Random seed (optional)", value="", placeholder="leave blank for random",
+            key=f"tf_{p.id}_{scene.id}_video_seed", disabled=running,
+        )
+        routing = row4[2].selectbox(
+            "Provider routing", ["free", "automatic", "premium"],
+            format_func=lambda value: {
+                "free": "Free: local or currently zero-priced model",
+                "automatic": "Automatic: free-first; never calls paid",
+                "premium": "Premium: approval + both budgets required",
+            }[value],
+            key=f"tf_{p.id}_{scene.id}_video_routing", disabled=running,
+        )
+        available_story_refs = filmmaking.scene_reference_paths(p, scene)
+        selected_story_roles = st.multiselect(
+            "Saved storyboard references to use",
+            options=sorted(available_story_refs),
+            default=sorted(available_story_refs),
+            key=f"tf_{p.id}_{scene.id}_video_saved_reference_roles",
+            disabled=running,
+            help="Choose which saved Character, Environment, and Object Bible images to send. "
+                 "Providers that do not support a selected reference type will be excluded.",
+        )
+        selected_story_refs = {
+            role: available_story_refs[role] for role in selected_story_roles
+        }
+        file_types = ["png", "jpg", "jpeg", "webp"]
+        refs1 = st.columns(2)
+        first_upload = refs1[0].file_uploader(
+            "First-frame reference (optional)", type=file_types,
+            key=f"tf_{p.id}_{scene.id}_video_first", disabled=running,
+        )
+        last_upload = refs1[1].file_uploader(
+            "Last-frame reference (first + last mode)", type=file_types,
+            key=f"tf_{p.id}_{scene.id}_video_last", disabled=running,
+        )
+        refs2 = st.columns(5)
+        character_upload = refs2[0].file_uploader(
+            "Character reference images", type=file_types, accept_multiple_files=True,
+            key=f"tf_{p.id}_{scene.id}_video_character", disabled=running,
+        )
+        environment_upload = refs2[1].file_uploader(
+            "Environment reference images", type=file_types, accept_multiple_files=True,
+            key=f"tf_{p.id}_{scene.id}_video_location", disabled=running,
+        )
+        object_upload = refs2[2].file_uploader(
+            "Object / prop references", type=file_types, accept_multiple_files=True,
+            key=f"tf_{p.id}_{scene.id}_video_object", disabled=running,
+        )
+        style_upload = refs2[3].file_uploader(
+            "Style reference images", type=file_types, accept_multiple_files=True,
+            key=f"tf_{p.id}_{scene.id}_video_style", disabled=running,
+        )
+        composition_upload = refs2[4].file_uploader(
+            "Composition reference images", type=file_types, accept_multiple_files=True,
+            key=f"tf_{p.id}_{scene.id}_video_composition", disabled=running,
+        )
+        source_video = st.file_uploader(
+            "Source video (video-to-video / continuation)", type=["mp4", "mov", "mkv", "webm"],
+            key=f"tf_{p.id}_{scene.id}_video_source", disabled=running,
+        )
+        current_scene_clip = scene.hero_clip or state.get("clip", "")
+        use_current_clip = st.checkbox(
+            "Use the current approved/rendered scene clip as the source video",
+            value=False,
+            key=f"tf_{p.id}_{scene.id}_video_use_current_clip",
+            disabled=running or not (current_scene_clip and Path(current_scene_clip).is_file()),
+        )
+        requested_reference_types = set(selected_story_refs)
+        if first_upload or mode in (
+            video_generation.GenerationMode.IMAGE_TO_VIDEO,
+            video_generation.GenerationMode.FIRST_FRAME,
+            video_generation.GenerationMode.FIRST_LAST_FRAME,
+        ):
+            requested_reference_types.add("first_frame")
+        if last_upload or mode == video_generation.GenerationMode.FIRST_LAST_FRAME:
+            requested_reference_types.add("last_frame")
+        if character_upload:
+            requested_reference_types.add("character")
+        if environment_upload:
+            requested_reference_types.add("environment")
+        if object_upload:
+            requested_reference_types.add("object")
+        if style_upload:
+            requested_reference_types.add("style")
+        if composition_upload:
+            requested_reference_types.add("composition")
+        if source_video or use_current_clip:
+            requested_reference_types.add("source_video")
+        variations = 1
+        if mode == video_generation.GenerationMode.VARIATIONS:
+            variations = st.slider(
+                "Variation count", 2, 8, 3,
+                key=f"tf_{p.id}_{scene.id}_video_variations", disabled=running,
+            )
+        supported = [(cap, cfg) for cap, cfg in discovered if cap.supports(mode)]
+        reference_compatible = [
+            (cap, cfg) for cap, cfg in supported
+            if requested_reference_types.issubset(cap.reference_types)
+        ]
+        if supported:
+            st.caption("Available for this mode: " + "; ".join(
+                f"{cap.display_name} ({cap.provider_id})" +
+                (f" — {cap.detail}" if cap.detail else "") for cap, _ in supported
+            ))
+        else:
+            st.warning(
+                "No configured workflow/model advertises this mode. Upload a matching ComfyUI API workflow, "
+                "or use the manual Flow prompt-pack and MP4 import workflow."
+            )
+        selected_provider = st.selectbox(
+            "Provider", ["automatic"] + [cap.provider_id for cap, _ in supported],
+            format_func=lambda value: "Router choice" if value == "automatic" else value,
+            key=f"tf_{p.id}_{scene.id}_video_provider", disabled=running or not supported,
+        )
+        if requested_reference_types and not reference_compatible:
+            st.error(
+                "No discovered provider supports all selected reference inputs: "
+                + ", ".join(sorted(requested_reference_types))
+                + ". Remove unsupported references or configure a compatible workflow/model."
+            )
+        selected_capability = next(
+            (cap for cap, _ in reference_compatible if cap.provider_id == selected_provider),
+            None,
+        )
+        if selected_provider != "automatic" and selected_capability is None:
+            st.warning(
+                "The selected provider cannot accept all requested reference types. "
+                "Remove the unsupported references or choose a compatible provider."
+            )
+        paid_providers = [(cap, cfg) for cap, cfg in reference_compatible if cap.paid]
+        selected_is_paid = selected_provider != "automatic" and any(
+            cap.provider_id == selected_provider for cap, _ in paid_providers
+        )
+        estimate = None
+        budget_ok = False
+        if selected_provider == "automatic":
+            eligible_paid = paid_providers
+        else:
+            eligible_paid = [(cap, cfg) for cap, cfg in paid_providers if cap.provider_id == selected_provider]
+        if eligible_paid:
+            cap, cfg = eligible_paid[0]
+            if cap.provider_id == "openrouter":
+                model_data = cfg.get("model")
+                estimate = video.estimate_cost(model_data, duration, resolution) if model_data else None
+            else:
+                try:
+                    estimate = float(p.settings.get("remote_comfy_estimate_usd", 0.0))
+                except (TypeError, ValueError):
+                    estimate = None
+            if estimate is not None:
+                estimate *= variations
+                st.info(f"Estimated total: ${estimate:.3f}. Provider usage may differ from this estimate.")
+                daily_usage = cache.usage_today()
+                daily_remaining = max(
+                    0.0, cache.video_daily_budget()
+                    - float(daily_usage.get("video_usd", 0.0) or 0.0)
+                    - float(daily_usage.get("video_usd_reserved", 0.0) or 0.0),
+                )
+                project_remaining = max(
+                    0.0, float(p.settings.get("paid_video_budget_usd", 0.0) or 0.0)
+                    - float(p.settings.get("paid_video_spent_usd", 0.0) or 0.0),
+                )
+                budget_ok = estimate <= daily_remaining and estimate <= project_remaining
+                st.caption(
+                    f"Remaining budgets — daily: ${daily_remaining:.3f}; project: ${project_remaining:.3f}."
+                )
+                if not budget_ok:
+                    st.error("Estimate exceeds the available daily or project budget.")
+            else:
+                st.warning("The selected paid provider has no known estimate; no paid request can run.")
+        if routing == "premium" and not p.settings.get("allow_paid_video", False):
+            st.warning("Enable paid hosted video in Render & Export before selecting Premium.")
+        if selected_is_paid and routing != "premium":
+            st.info("Paid providers are available only in Premium routing; Free and Automatic never call paid services.")
+        if routing != "premium" and not any(not cap.paid for cap, _ in reference_compatible):
+            st.warning(
+                "No compatible local or currently zero-priced hosted provider is available for Free/Automatic. "
+                "Configure local ComfyUI, refresh the hosted model catalogue, or use manual Flow."
+            )
+        paid_approved = st.checkbox(
+            "I approve the displayed premium estimate for this generation.",
+            value=False, key=f"tf_{p.id}_{scene.id}_video_paid_approval",
+            disabled=running or routing != "premium" or estimate is None or not budget_ok
+            or not p.settings.get("allow_paid_video", False),
+        )
+        if routing == "premium":
+            has_routed_provider = bool(
+                eligible_paid and estimate is not None and estimate > 0 and budget_ok
+                and p.settings.get("allow_paid_video", False)
+            )
+        elif selected_provider == "automatic":
+            has_routed_provider = any(not cap.paid for cap, _ in reference_compatible)
+        else:
+            has_routed_provider = any(
+                cap.provider_id == selected_provider and not cap.paid for cap, _ in reference_compatible
+            )
+        can_generate = bool(
+            supported and has_routed_provider and (routing != "premium" or paid_approved)
+        )
+        generate = st.button(
+            "Generate video candidate(s)",
+            type="primary",
+            key=f"tf_{p.id}_{scene.id}_video_generate",
+            disabled=running or not can_generate,
+        )
+
+        def queue_video_request(req, route, selected_id, approved):
+            state["last_video_request"] = req.model_dump(mode="json")
+            state["last_video_routing"] = route
+            state["last_video_provider"] = selected_id
+            state["last_video_premium_approved"] = False
+            p.save()
+            return jobs.MANAGER.start_task(
+                p, "video_generation",
+                lambda project, event: jobs.generate_video_candidates(
+                    project, scene.id, req, routing_mode=route,
+                    provider_id=selected_id, premium_approved=approved,
+                    should_cancel=event.is_set,
+                ),
+            )
+
+        if generate:
+            try:
+                def save_ref(upload, name):
+                    if upload is None:
+                        return None
+                    suffix = f"{int(time.time() * 1000)}_{name}"
+                    return Path(_save_upload(p, upload, f"scenes/{scene.id}/video_references", suffix))
+
+                first = save_ref(first_upload, "first")
+                if first is None:
+                    continuity_frame = state.get("continuity_first_frame", "")
+                    if continuity_frame and Path(continuity_frame).is_file():
+                        first = Path(continuity_frame)
+                last = save_ref(last_upload, "last")
+                chars = list(selected_story_refs.get("character", [])) + [
+                    Path(_save_upload(p, upload, f"scenes/{scene.id}/video_references",
+                                      f"{int(time.time() * 1000)}_character_{index}"))
+                    for index, upload in enumerate(character_upload or [])
+                ]
+                locations = list(selected_story_refs.get("environment", [])) + [
+                    Path(_save_upload(p, upload, f"scenes/{scene.id}/video_references",
+                                      f"{int(time.time() * 1000)}_environment_{index}"))
+                    for index, upload in enumerate(environment_upload or [])
+                ]
+                objects = list(selected_story_refs.get("object", [])) + [
+                    Path(_save_upload(p, upload, f"scenes/{scene.id}/video_references",
+                                      f"{int(time.time() * 1000)}_object_{index}"))
+                    for index, upload in enumerate(object_upload or [])
+                ]
+                styles = [Path(_save_upload(p, upload, f"scenes/{scene.id}/video_references",
+                                            f"{int(time.time() * 1000)}_style_{index}"))
+                          for index, upload in enumerate(style_upload or [])]
+                compositions = [Path(_save_upload(p, upload, f"scenes/{scene.id}/video_references",
+                                                  f"{int(time.time() * 1000)}_composition_{index}"))
+                                for index, upload in enumerate(composition_upload or [])]
+                source_path = None
+                if source_video is not None:
+                    source_path = Path(_save_upload(
+                        p, source_video, f"scenes/{scene.id}/video_references",
+                        f"{int(time.time() * 1000)}_source",
+                    ))
+                elif use_current_clip and current_scene_clip and Path(current_scene_clip).is_file():
+                    source_path = Path(current_scene_clip)
+                if mode in (video_generation.GenerationMode.FIRST_FRAME,
+                            video_generation.GenerationMode.IMAGE_TO_VIDEO) and first is None:
+                    fallback = state.get("locked_image") or state.get("image")
+                    first = Path(fallback) if fallback and Path(fallback).is_file() else None
+                if mode == video_generation.GenerationMode.FIRST_LAST_FRAME and first is None:
+                    fallback = state.get("locked_image") or state.get("image")
+                    first = Path(fallback) if fallback and Path(fallback).is_file() else None
+                seed = int(seed_text) if seed_text.strip() else None
+                refs = video_generation.ReferenceImages(
+                    first_frame=first, last_frame=last, character=chars,
+                    environment=locations, object=objects, style=styles,
+                    composition=compositions, source_video=source_path,
+                )
+                request = video_generation.VideoGenerationRequest(
+                    mode=mode,
+                    prompt=base_prompt,
+                    negative_prompt=negative,
+                    duration=float(duration),
+                    resolution=resolution,
+                    aspect_ratio=aspect,
+                    fps=int(fps),
+                    camera_movement=camera,
+                    shot_size=shot,
+                    camera_angle=angle,
+                    camera_position=scene.camera_position,
+                    lens=lens,
+                    depth_of_field=scene.depth_of_field,
+                    lighting=lighting,
+                    weather=weather,
+                    time_of_day=time_of_day,
+                    subject_action=scene.action,
+                    environment_motion=environment_motion,
+                    background_activity=scene.background_activity,
+                    movement_direction=scene.movement_direction,
+                    opening_frame=scene.opening_frame,
+                    ending_frame=scene.ending_frame,
+                    motion_intensity=float(intensity),
+                    visual_style=style_name,
+                    colour_palette=palette,
+                    seed=seed,
+                    references=refs,
+                    variations=int(variations),
+                )
+                requested_provider = "" if selected_provider == "automatic" else selected_provider
+                if routing == "premium" and not paid_approved:
+                    st.error("Premium generation needs explicit approval of the estimate.")
+                else:
+                    if mode == video_generation.GenerationMode.VARIATIONS and request.seed is None:
+                        request = request.model_copy(update={"seed": random.randint(1, 2 ** 31 - variations)})
+                    started = queue_video_request(request, routing, requested_provider, paid_approved)
+                    if started:
+                        st.session_state[f"tf_was_running_{p.id}"] = True
+                        st.rerun()
+                    else:
+                        st.warning("Another background job is already running for this project.")
+            except (TypeError, ValueError, OSError) as exc:
+                st.error(f"Video request is invalid: {exc}")
+        previous_job = p.data.get("job") or {}
+        saved_request = state.get("last_video_request")
+        if (saved_request and previous_job.get("kind") == "video_generation"
+                and previous_job.get("status") in ("interrupted", "error", "cancelled")):
+            st.warning("The last video-generation job did not finish. Its request and completed candidates are saved.")
+            if st.button(
+                "Retry / resume last video request",
+                key=f"tf_{p.id}_{scene.id}_video_retry",
+                disabled=running,
+            ):
+                try:
+                    retry_request = video_generation.VideoGenerationRequest.model_validate(saved_request)
+                    retry_route = str(state.get("last_video_routing", "free"))
+                    retry_provider = str(state.get("last_video_provider", ""))
+                    if retry_route == "premium" and not paid_approved:
+                        st.error("Premium retry requires fresh explicit approval of the current estimate.")
+                    else:
+                        started = queue_video_request(
+                            retry_request, retry_route, retry_provider, paid_approved,
+                        )
+                        if started:
+                            st.session_state[f"tf_was_running_{p.id}"] = True
+                            st.rerun()
+                        else:
+                            st.warning("Another background job is already running for this project.")
+                except (TypeError, ValueError, OSError) as exc:
+                    st.error(f"Saved video request is invalid: {exc}")
+        versions = state.get("video_versions", [])
+        if versions:
+            st.markdown("**Candidates and approved versions**")
+            comparison = [
+                version for version in versions[-4:]
+                if version.get("status") != "rejected" and Path(version.get("path", "")).is_file()
+            ]
+            if len(comparison) > 1:
+                st.markdown("**Compare recent candidates**")
+                columns = st.columns(min(4, len(comparison)))
+                for index, version in enumerate(comparison):
+                    with columns[index]:
+                        st.caption(
+                            f"{version.get('status', 'candidate').title()} · "
+                            f"{version.get('provider', 'provider')} · {version.get('created_at', '')}"
+                        )
+                        st.video(str(version["path"]))
+            for version in reversed(versions[-8:]):
+                path = Path(version.get("path", ""))
+                if not path.is_file():
+                    continue
+                label = f"{version.get('status', 'candidate').title()} · {version.get('provider', 'provider')} · " \
+                        f"{version.get('mode', 'video')} · {version.get('created_at', '')}"
+                with st.expander(label, expanded=version.get("status") == "approved"):
+                    st.video(str(path))
+                    actual_cost = version.get("actual_cost_usd")
+                    cost_label = (
+                        f"Settled estimate: ${float(version.get('settled_cost_usd', 0.0) or 0.0):.3f} "
+                        "(provider did not report actual cost)"
+                        if actual_cost is None else f"Actual cost: ${float(actual_cost):.3f}"
+                    )
+                    st.caption(
+                        f"Model: {version.get('model') or 'workflow-defined'} · "
+                        f"Seed: {version.get('seed') if version.get('seed') is not None else 'workflow default'} · "
+                        f"{cost_label}"
+                    )
+                    st.code(version.get("prompt", ""), language=None)
+                    actions = st.columns(2)
+                    if actions[0].button(
+                        "Approve / restore as current clip",
+                        key=f"tf_{p.id}_{scene.id}_approve_{version.get('id')}", disabled=running,
+                    ):
+                        try:
+                            jobs.approve_video_version(p, scene.id, str(version.get("id")))
+                            st.rerun()
+                        except (OSError, ValueError) as exc:
+                            st.error(f"Could not approve candidate: {exc}")
+                    if actions[1].button(
+                        "Reject candidate",
+                        key=f"tf_{p.id}_{scene.id}_reject_{version.get('id')}", disabled=running,
+                    ) and version.get("status") != "rejected":
+                        try:
+                            jobs.reject_video_version(p, scene.id, str(version.get("id")))
+                            st.rerun()
+                        except ValueError as exc:
+                            st.error(f"Could not reject candidate: {exc}")
+
+
 def _hero_clips_panel(p: jobs.Project, running: bool) -> None:
     with st.expander("🎞️ Hero Clips Drawer (Free Motion Hook)", expanded=False):
         if not p.plan:
@@ -1696,6 +2611,169 @@ def _hero_clips_panel(p: jobs.Project, running: bool) -> None:
                                            mime="image/png", key=f"tf_{p.id}_hero_frame_dl_{index}")
 
 
+def _film_director_panel(p: jobs.Project, running: bool) -> None:
+    plan = p.plan
+    if not plan or not plan.scenes:
+        return
+    director_state = p.data.get("film_director") or {}
+    with st.expander("🎬 AI Film Director · structured actions & continuity", expanded=False):
+        scene_ids = [scene.id for scene in plan.scenes]
+        selected_scene_id = st.selectbox(
+            "Direct this shot",
+            scene_ids,
+            format_func=lambda scene_id: next(
+                f"{index + 1}. {scene.title or 'Untitled'}"
+                for index, scene in enumerate(plan.scenes) if scene.id == scene_id
+            ),
+            key=f"tf_{p.id}_director_scene",
+            disabled=running,
+        )
+        instruction = st.text_area(
+            "Director instruction",
+            placeholder="Make the next scene more suspenseful while preserving the character and location.",
+            max_chars=2000,
+            key=f"tf_{p.id}_director_instruction",
+            disabled=running,
+        )
+        text_ai_consent = st.checkbox(
+            "Allow a configured text-AI provider to draft structured actions. Provider account limits or billing may apply.",
+            key=f"tf_{p.id}_director_text_ai_consent",
+            disabled=running,
+        )
+        if st.button(
+            "Draft Director actions",
+            key=f"tf_{p.id}_director_draft",
+            disabled=running or not instruction.strip() or not text_ai_consent,
+            type="primary",
+        ):
+            if jobs.MANAGER.start_task(
+                p, "film_director",
+                lambda project, _event, text=instruction, sid=selected_scene_id:
+                filmmaking.propose_actions(project, text, sid, project.log),
+            ):
+                st.session_state[f"tf_was_running_{p.id}"] = True
+                st.rerun()
+            st.warning("Another background job is already running for this project.")
+        st.caption(
+            "The Director returns a bounded action plan using the story, shot order, bibles, approved versions "
+            "and audio cues. Nothing is applied until you select and approve it. Image/video actions only prepare "
+            "prompts; use the existing generation controls separately."
+        )
+
+        proposal = director_state.get("latest_proposal") or {}
+        if proposal.get("actions"):
+            st.markdown(
+                f"**Latest proposal** · {proposal.get('model', 'text model')} · "
+                f"{proposal.get('status', 'pending')}"
+            )
+            st.caption(proposal.get("instruction", ""))
+            selected_actions = []
+            for action in proposal["actions"]:
+                action_id = str(action.get("id", ""))
+                if not action_id:
+                    continue
+                label = f"{action.get('type', 'action').replace('_', ' ').title()}: {action.get('title', '')}"
+                with st.container(border=True):
+                    choose = st.checkbox(
+                        label,
+                        value=False,
+                        key=f"tf_{p.id}_director_action_{proposal.get('id')}_{action_id}",
+                        disabled=running or action.get("status") == "approved",
+                    )
+                    st.caption(action.get("rationale", ""))
+                    if action.get("updates"):
+                        st.json(action["updates"])
+                    if choose:
+                        selected_actions.append(action_id)
+            if st.button(
+                "Approve and apply selected actions",
+                key=f"tf_{p.id}_director_apply_{proposal.get('id')}",
+                disabled=running or not selected_actions,
+            ):
+                try:
+                    result = filmmaking.apply_actions(p, str(proposal["id"]), selected_actions)
+                    _flash(f"Applied {result['applied']} approved Director action(s)")
+                    st.rerun()
+                except (OSError, TypeError, ValueError) as exc:
+                    st.error(f"Could not apply Director actions: {exc}")
+
+        if st.button(
+            "Run metadata continuity review",
+            key=f"tf_{p.id}_continuity_review",
+            disabled=running,
+        ):
+            try:
+                report = filmmaking.analyze_continuity(p)
+                p.data.setdefault("film_director", {})["continuity_report"] = report
+                p.save()
+                st.rerun()
+            except ValueError as exc:
+                st.error(f"Continuity review failed: {exc}")
+        report = (p.data.get("film_director") or {}).get("continuity_report") or {}
+        if report:
+            findings = report.get("findings") or []
+            st.markdown(
+                f"**Continuity review:** {len(findings)} finding(s) · "
+                f"rule confidence {float(report.get('confidence', 0.0)):.0%}"
+            )
+            st.caption(
+                "Metadata-based review only; it does not recognize faces or determine semantic video continuity. "
+                "Use human review for appearance, action and visual match."
+            )
+            for finding in findings[:30]:
+                st.warning(
+                    f"{finding.get('scene', 'Project')} · {finding.get('message', '')} "
+                    f"({float(finding.get('confidence', 0.0)):.0%}) "
+                    f"Next: {finding.get('suggestion', '')}"
+                )
+            if not findings:
+                st.success("No storyboard-metadata continuity warnings were found.")
+
+        target_scene = next((scene for scene in plan.scenes if scene.id == selected_scene_id), None)
+        if target_scene is not None:
+            index = scene_ids.index(selected_scene_id)
+            previous = plan.scenes[index - 1] if index > 0 else None
+            previous_state = p.state(previous.id) if previous else {}
+            previous_clip = filmmaking.existing_scene_clip(previous, previous_state) if previous else ""
+            frame_state = p.state(selected_scene_id)
+            if previous is not None and previous_clip and Path(previous_clip).is_file():
+                if st.button(
+                    "Prepare preceding approved clip's final frame as this shot's reference",
+                    key=f"tf_{p.id}_continuity_frame_{selected_scene_id}",
+                    disabled=running,
+                ):
+                    try:
+                        frame = filmmaking.use_previous_scene_final_frame(p, selected_scene_id)
+                        st.success(f"Saved continuity frame: {frame.name}")
+                        st.rerun()
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        st.error(f"Could not prepare continuity frame: {exc}")
+            continuity_frame = frame_state.get("continuity_first_frame", "")
+            if continuity_frame and Path(continuity_frame).is_file():
+                st.image(continuity_frame, caption="Preceding scene's final frame · available as a video reference")
+
+        alternatives = (p.data.get("film_director") or {}).get("alternatives") or {}
+        scene_alternatives = alternatives.get(selected_scene_id) or []
+        if scene_alternatives:
+            st.markdown("**Approved alternative prompt treatments**")
+            for alternative in scene_alternatives:
+                st.caption(alternative.get("label", "Alternative"))
+                st.code(alternative.get("video_prompt", ""), language=None)
+                if st.button(
+                    "Use this video prompt",
+                    key=f"tf_{p.id}_director_alt_{selected_scene_id}_{alternative.get('id')}",
+                    disabled=running,
+                ):
+                    try:
+                        filmmaking.apply_alternative_prompt(
+                            p, selected_scene_id, str(alternative.get("id")),
+                        )
+                        _flash("Alternative prompt applied. Review it before generating a clip.")
+                        st.rerun()
+                    except (TypeError, ValueError) as exc:
+                        st.error(f"Could not apply alternative prompt: {exc}")
+
+
 def page_storyboard() -> None:
     p = _project()
     plan = p.plan if p else None
@@ -1713,6 +2791,7 @@ def page_storyboard() -> None:
     c4.metric("Rendered", f"{done}/{n}")
     _alignment_beats_panel(p)
     _visual_bible_panel(p, running)
+    _film_director_panel(p, running)
     _channel_library_panel(p, running)
     _style_reference_panel(p, running)
     _hero_clips_panel(p, running)
@@ -1755,6 +2834,31 @@ def page_storyboard() -> None:
         jobs.MANAGER.start_render(p, failed, assemble=False)
         st.session_state[f"tf_was_running_{p.id}"] = True
         st.rerun()
+    with st.expander("🧩 Conversational multi-clip editing", expanded=False):
+        selected = st.multiselect(
+            "Selected clips",
+            [scene.id for scene in plan.scenes],
+            format_func=lambda scene_id: next(
+                (f"{scene.title} ({scene.id})" for scene in plan.scenes if scene.id == scene_id),
+                scene_id,
+            ),
+            key=f"tf_{p.id}_multiclip_selection",
+        )
+        instruction = st.text_area(
+            "Editing instruction",
+            placeholder="Make these clips feel like the same rainy evening and improve transitions.",
+            key=f"tf_{p.id}_multiclip_instruction",
+        )
+        if st.button("Generate edit plan", disabled=running, key=f"tf_{p.id}_multiclip_plan"):
+            try:
+                edit_plan = advanced_features.plan_multiclip_edit(selected, instruction)
+                p.data.setdefault("multi_clip_edits", []).append(edit_plan)
+                p.data["multi_clip_edits"] = p.data["multi_clip_edits"][-30:]
+                p.save()
+                st.success("Structured edit plan created. Originals remain untouched until approval.")
+                st.json(edit_plan)
+            except ValueError as exc:
+                st.error(str(exc))
     chapter_groups = planner.group_chapters(plan.scenes)
     chapter_names = [name for name, _ in chapter_groups]
     chosen_chapter = st.selectbox("Storyboard chapter", chapter_names, key=f"tf_{p.id}_storyboard_chapter")
@@ -1971,6 +3075,47 @@ def page_timeline() -> None:
     running = _running(p)
     st.markdown("#### 🎞️ Timeline & Visual Pacing")
     _alignment_beats_panel(p)
+    with st.expander("🎼 Scene-aware soundtrack arrangement", expanded=False):
+        identity = p.data.get("original_music")
+        if identity:
+            arrangement = identity.get("arrangement") or ai_music_director.create_scene_arrangement(p, identity)
+            rows = [{
+                "Scene": section["scene_id"],
+                "Title": section["title"],
+                "Section": section["section"],
+                "Start": section["start"],
+                "Duration": section["duration"],
+                "Intensity": section["intensity"],
+                "Fade in": section["fade_in"],
+                "Fade out": section["fade_out"],
+                "Duck": section["duck_to_narration"],
+                "Override": section["override"],
+            } for section in arrangement["sections"]]
+            if rows:
+                import pandas as pd
+                edited = st.data_editor(
+                    pd.DataFrame(rows),
+                    hide_index=True,
+                    width="stretch",
+                    key=f"tf_{p.id}_scene_music_arrangement",
+                    disabled=running,
+                )
+                if st.button("Approve scene music arrangement", key=f"tf_{p.id}_approve_music_arrangement"):
+                    identity["arrangement"] = dict(arrangement)
+                    identity["arrangement"]["approved"] = True
+                    identity["arrangement"]["sections"] = [
+                        {**section, "intensity": float(row["Intensity"]),
+                         "fade_in": float(row["Fade in"]), "fade_out": float(row["Fade out"]),
+                         "override": str(row["Override"]), "duck_to_narration": bool(row["Duck"]),
+                         "section": str(row["Section"])}
+                        for section, (_, row) in zip(arrangement["sections"], edited.iterrows())
+                    ]
+                    p.data["original_music"] = identity
+                    p.save()
+                    st.success("Scene-aware soundtrack arrangement approved.")
+            st.caption("Narration alignment and beat markers drive fade timing and ducking where available.")
+        else:
+            st.info("Create and approve an Original Music identity in Audio first.")
 
     est_total = _est_runtime(p, plan)
     try:
@@ -1988,11 +3133,140 @@ def page_timeline() -> None:
     k3.metric("Scenes Count", f"{len(plan.scenes)} cuts")
     k4.metric("Total Spoken Words", f"{all_words} words", help="Based on standard ~2.35 words/sec narration speed")
     if st.button("🧪 Run free local visual QA", disabled=running):
-        qa = jobs.quality.inspect_project(plan, p.data.get("scene_state") or {},
-                                          p.settings.get("char_refs") or {}, jobs.render_size(p.settings)[:2])
-        p.data["visual_qa"] = qa
-        p.save()
+        scene_states = p.data.get("scene_state") or {}
+        qa_inputs = []
+        for scene in plan.scenes:
+            state = scene_states.get(scene.id) or {}
+            image = state.get("locked_image") or state.get("image", "")
+            clip = next(
+                (path for path in (state.get("clip"), scene.hero_clip) if path and Path(path).is_file()),
+                "",
+            )
+            qa_inputs.append((scene.id, jobs._file_sig(str(image)), jobs._file_sig(str(clip))))
+        reference_inputs = sorted(
+            (str(name), jobs._file_sig(str(path)))
+            for name, path in (p.settings.get("char_refs") or {}).items()
+        )
+        fingerprint = jobs._fp(qa_inputs, reference_inputs, jobs.render_size(p.settings)[:2])
+        previous_qa = p.data.get("visual_qa") or {}
+        if previous_qa.get("fingerprint") == fingerprint:
+            st.info("Visual QA is unchanged; showing the cached report.")
+        else:
+            qa = jobs.quality.inspect_project(
+                plan, scene_states, p.settings.get("char_refs") or {},
+                jobs.render_size(p.settings)[:2], include_video=True,
+            )
+            qa["fingerprint"] = fingerprint
+            p.data["visual_qa"] = qa
+            p.save()
     _visual_qa_panel(p)
+    with st.expander("🛠️ Advanced post-production tools", expanded=False):
+        tool1, tool2 = st.columns(2)
+        with tool1:
+            st.markdown("**Object edit / mask version**")
+            operation = st.selectbox(
+                "Operation", ["remove", "replace", "insert", "appearance", "colour", "background"],
+                key=f"tf_{p.id}_advanced_object_operation",
+            )
+            edit_prompt = st.text_area(
+                "Natural-language edit",
+                key=f"tf_{p.id}_advanced_object_prompt",
+                placeholder="Remove the passing pedestrian while preserving the main character.",
+            )
+            mask_upload = st.file_uploader(
+                "Optional object/mask image", type=["png", "jpg", "jpeg", "webp"],
+                key=f"tf_{p.id}_advanced_object_mask",
+            )
+            if st.button("Create preserved edit version", disabled=running,
+                         key=f"tf_{p.id}_advanced_object_create"):
+                clip = next(
+                    (scene.hero_clip for scene in plan.scenes if scene.hero_clip and Path(scene.hero_clip).is_file()),
+                    "",
+                )
+                if not clip:
+                    st.warning("No approved scene clip is available for object editing.")
+                else:
+                    record = advanced_features.create_edit_version(
+                        p, plan.scenes[0].id, Path(clip), operation, edit_prompt,
+                    )
+                    base_url = str(p.settings.get("comfyui_url", "")).strip()
+                    workflow_path = str(p.settings.get("comfyui_video_edit_workflow_json", "")).strip()
+                    preset = str(p.settings.get("comfyui_video_edit_preset", "video_object_edit"))
+                    mask_path = None
+                    if mask_upload is not None:
+                        mask_path = Path(_save_upload(
+                            p, mask_upload, "advanced_edits", f"{record['id']}_mask",
+                        ))
+                    if base_url and workflow_path and Path(workflow_path).is_file():
+                        try:
+                            output = p.dir / "advanced_edits" / plan.scenes[0].id / f"{record['id']}.mp4"
+                            generated = comfyui_bridge.generate_video_edit(
+                                base_url, preset, Path(workflow_path), Path(clip),
+                                f"{operation}: {edit_prompt}".strip(),
+                                output, mask_image=mask_path,
+                                should_cancel=lambda: bool(running),
+                                allow_remote=bool(p.settings.get("allow_remote_comfy", False)),
+                            )
+                            record["path"] = str(generated)
+                            record["status"] = "generated"
+                            p.save()
+                            st.success(f"Edit version {record['id']} generated; original clip is unchanged.")
+                            st.video(str(generated))
+                        except (RuntimeError, ValueError, TimeoutError, OSError) as exc:
+                            record["status"] = "workflow_error"
+                            record["error"] = str(exc)
+                            p.save()
+                            st.error(f"ComfyUI edit unavailable: {exc}")
+                            st.caption("The FFmpeg outpaint/other local fallbacks remain available.")
+                    else:
+                        st.success(f"Edit version {record['id']} planned; original clip is unchanged.")
+                        st.caption("Configure a compatible exported ComfyUI video-edit workflow to generate it.")
+        with tool2:
+            st.markdown("**Motion path / outpaint**")
+            motion_preset = st.selectbox(
+                "Motion preset", list(advanced_features.MOTION_PATH_PRESETS),
+                key=f"tf_{p.id}_advanced_motion",
+            )
+            motion_name = st.text_input(
+                "Template name", key=f"tf_{p.id}_advanced_motion_name",
+            )
+            if st.button("Save motion template", key=f"tf_{p.id}_advanced_motion_save"):
+                try:
+                    template = advanced_features.save_motion_template(
+                        p, motion_name, [{"x": 0.2, "y": 0.5}, {"x": 0.8, "y": 0.5}],
+                        motion_preset,
+                    )
+                    st.success(f"Saved motion template {template['name']}.")
+                except ValueError as exc:
+                    st.error(str(exc))
+            target_ratio = st.selectbox(
+                "Outpainting target", list(advanced_features.OUTPAINT_TARGETS),
+                key=f"tf_{p.id}_advanced_outpaint",
+            )
+            subject_x = st.slider(
+                "Subject horizontal position", 0.0, 1.0, 0.5, 0.05,
+                key=f"tf_{p.id}_advanced_subject_x",
+            )
+            if st.button("Create FFmpeg outpaint fallback", disabled=running,
+                         key=f"tf_{p.id}_advanced_outpaint_run"):
+                clip = next(
+                    (state.get("clip") for state in p.data.get("scene_state", {}).values()
+                     if state.get("clip") and Path(state["clip"]).is_file()),
+                    "",
+                )
+                if not clip:
+                    st.warning("No generated clip is available.")
+                else:
+                    source = Path(clip)
+                    output = p.dir / "advanced_outpaint" / f"{source.stem}-{target_ratio.replace(' ', '_').replace(':', 'x')}.mp4"
+                    try:
+                        report = advanced_features.outpaint_fallback(
+                            source, output, target_ratio, subject_x,
+                        )
+                        st.success("Outpaint fallback created without stretching the source.")
+                        st.json(report)
+                    except (RuntimeError, ValueError, FileNotFoundError) as exc:
+                        st.error(str(exc))
     engine_col, apply_col, choreo_col = st.columns([2, 1, 1])
     bulk_engine = engine_col.selectbox(
         "Bulk videoSource", list(VIDEO_SOURCES),
@@ -2184,6 +3458,20 @@ def page_audio() -> None:
         return
     running = _running(p)
     s = p.settings
+    with st.expander("🎧 Synchronized audio & stems", expanded=False):
+        clip_candidates = [
+            path for state in p.data.get("scene_state", {}).values()
+            for path in (state.get("clip"), state.get("hero_clip"))
+            if path and Path(path).is_file()
+        ]
+        selected_clip = st.selectbox(
+            "Preview clip", [""] + clip_candidates,
+            key=f"tf_{p.id}_sync_clip",
+        )
+        if selected_clip:
+            report = advanced_features.synchronized_audio_report(Path(selected_clip))
+            st.json(report)
+            st.caption("TubeForge keeps generated audio separate and provides ducking/mixing at render.")
     st.markdown("#### 🎙️ Narrator")
     c1, c2 = st.columns(2)
     with c1:
@@ -2371,6 +3659,165 @@ def page_audio() -> None:
             st.caption("Use the code block's copy button, then generate each block in your free external voice tool.")
             st.code(script_blocks, language=None, height=260)
     st.markdown("#### 🎼 Soundtrack")
+    with st.expander("🎼 AI Original Music Composer & Soundtrack Design", expanded=True):
+        styles = st.multiselect(
+            "Professional composition styles",
+            ai_music_director.COMPOSITION_STYLES,
+            default=s.get("soundtrack_styles", []),
+            key=f"tf_{p.id}_soundtrack_styles",
+        )
+        natural_language = st.text_area(
+            "Describe the music you want",
+            value=s.get("soundtrack_natural_language", ""),
+            placeholder="Peaceful warm piano and strings, with a hopeful final resolution.",
+            key=f"tf_{p.id}_soundtrack_language",
+        )
+        p1, p2, p3, p4 = st.columns(4)
+        calmness = p1.slider("Calmness", 0.0, 1.0, float(s.get("soundtrack_calmness", 0.75)), 0.05)
+        warmth = p2.slider("Emotional warmth", 0.0, 1.0, float(s.get("soundtrack_warmth", 0.75)), 0.05)
+        beauty = p3.slider("Beauty", 0.0, 1.0, float(s.get("soundtrack_beauty", 0.85)), 0.05)
+        uplift = p4.slider("Uplifting", 0.0, 1.0, float(s.get("soundtrack_uplift", 0.55)), 0.05)
+        p5, p6, p7, p8 = st.columns(4)
+        dramatic = p5.slider("Dramatic", 0.0, 1.0, float(s.get("soundtrack_dramatic", 0.55)), 0.05)
+        density = p6.slider("Instrument density", 0.0, 1.0, float(s.get("soundtrack_density", 0.55)), 0.05)
+        activity = p7.slider("Rhythmic activity", 0.0, 1.0, float(s.get("soundtrack_activity", 0.35)), 0.05)
+        complexity = p8.slider("Complexity", 0.0, 1.0, float(s.get("soundtrack_complexity", 0.45)), 0.05)
+        tempo = st.slider("Tempo (BPM)", 48, 120,
+                          int(s.get("soundtrack_tempo", 82)), 1,
+                          key=f"tf_{p.id}_soundtrack_tempo")
+        if st.button("Compose project music brief", key=f"tf_{p.id}_compose_music_brief"):
+            brief = ai_music_director.create_music_brief(p, natural_language, styles)
+            brief.update({
+                "calmness": calmness, "emotional_warmth": warmth, "beauty": beauty,
+                "uplifting_intensity": uplift, "dramatic_intensity": dramatic,
+                "instrument_density": density, "rhythmic_activity": activity,
+                "musical_complexity": complexity, "tempo": tempo,
+            })
+            p.data["music_brief_candidates"] = [brief]
+            p.data["original_music"] = ai_music_director.save_music_identity(
+                p, brief, ai_music_director.create_scene_arrangement(p, brief),
+            )
+            p.settings["soundtrack_styles"] = list(styles)
+            p.settings["soundtrack_natural_language"] = natural_language
+            p.settings.update({
+                "soundtrack_calmness": calmness, "soundtrack_warmth": warmth,
+                "soundtrack_beauty": beauty, "soundtrack_uplift": uplift,
+                "soundtrack_dramatic": dramatic, "soundtrack_density": density,
+                "soundtrack_activity": activity, "soundtrack_complexity": complexity,
+                "soundtrack_tempo": tempo,
+            })
+            p.save()
+            st.success("Project-specific musical identity created.")
+        identity = p.data.get("original_music")
+        if identity:
+            st.caption(
+                f"Approved identity · {identity.get('key', '')} · "
+                f"{identity.get('tempo', '')} BPM · "
+                f"{', '.join(identity.get('styles', []))}"
+            )
+            st.json({
+                "chord_progression": identity.get("chord_progression"),
+                "instruments": identity.get("instruments"),
+                "arrangement": identity.get("arrangement"),
+                "provider": identity.get("provider"),
+                "model": identity.get("model"),
+                "estimated_cost_usd": identity.get("estimated_cost_usd", 0.0),
+            })
+        if st.button("Generate 3 original arrangement previews",
+                     key=f"tf_{p.id}_music_candidates", disabled=running):
+            brief = p.data.get("original_music") or ai_music_director.create_music_brief(p, natural_language, styles)
+            candidates = []
+            for index in range(3):
+                candidate_brief = ai_music_director.revise_brief_after_similarity(brief, index + 1)
+                candidate = ai_music_director.generate_candidate_audio(
+                    p, candidate_brief,
+                    p.dir / "music_candidates" / f"candidate-{index + 1}.wav",
+                    seed_variant=index,
+                )
+                if Path(candidate["path"]).is_file():
+                    analysis = ai_music_director.analyze_audio(Path(candidate["path"]))
+                    candidate.update(analysis)
+                    candidate["metadata"] = ai_music_director.metadata_fingerprint(candidate_brief)
+                    candidate["uniqueness"] = ai_music_director.check_uniqueness(
+                        candidate,
+                        float(s.get("music_uniqueness_threshold", 0.82)),
+                    )
+                candidates.append(candidate)
+            p.data["music_candidates"] = candidates
+            p.save()
+        for candidate in p.data.get("music_candidates", [])[-3:]:
+            if candidate.get("path") and Path(candidate["path"]).is_file():
+                cols = st.columns([3, 1])
+                with cols[0]:
+                    st.audio(candidate["path"])
+                    st.caption(
+                        f"{candidate.get('provider')} · {candidate.get('model')} · "
+                        f"${float(candidate.get('estimated_cost_usd', 0.0)):.2f}"
+                    )
+                with cols[1]:
+                    uniqueness = candidate.get("uniqueness") or {}
+                    st.caption("Unique candidate" if uniqueness.get("approved") else "Similarity warning")
+                    if st.button("Approve", key=f"tf_{p.id}_approve_{candidate['track_id']}"):
+                        approved = ai_music_director.approve_track(
+                            p,
+                            candidate["brief"],
+                            Path(candidate["path"]),
+                            provider=candidate["provider"],
+                            model=candidate["model"],
+                            threshold=float(s.get("music_uniqueness_threshold", 0.82)),
+                        )
+                        if approved["status"] == "approved":
+                            ai_music_director.save_music_identity(
+                                p, candidate["brief"],
+                                ai_music_director.create_scene_arrangement(p, candidate["brief"]),
+                            )
+                            st.success("Approved soundtrack identity saved.")
+                            st.rerun()
+                        else:
+                            st.error("Rejected by the uniqueness database: " +
+                                     "; ".join(
+                                         str(match["failed_checks"])
+                                         for match in approved["uniqueness"].get("matches", [])
+                                     ))
+    threshold = st.slider(
+        "Cross-project uniqueness threshold",
+        0.50, 0.98, float(s.get("music_uniqueness_threshold", 0.82)), 0.01,
+        help="Higher values allow less similar music; this database is heuristic, not a mathematical guarantee.",
+        key=f"tf_{p.id}_music_uniqueness_threshold",
+    )
+    if threshold != float(s.get("music_uniqueness_threshold", 0.82)):
+        p.settings["music_uniqueness_threshold"] = threshold
+        p.save()
+    with st.expander("📚 Music History & Uniqueness", expanded=False):
+        database = ai_music_director.load_uniqueness_db()
+        tracks = database["tracks"]
+        st.caption(f"{len(tracks)} approved AI-generated track record(s) across restarts.")
+        if tracks:
+            history_rows = [{
+                "Track": track["track_id"],
+                "Project": track["project_id"],
+                "Date": track["creation_date"],
+                "Provider": track["provider"],
+                "Model": track["model"],
+                "Tempo": track["metadata"]["tempo"],
+                "Key": track["metadata"]["key"],
+                "Instruments": ", ".join(track["metadata"]["instrumentation"]),
+                "Warning": "approved" if track["status"] == "approved" else track["status"],
+            } for track in tracks[-100:]]
+            st.dataframe(history_rows, hide_index=True, width="stretch")
+            track_ids = [track["track_id"] for track in tracks]
+            if len(track_ids) >= 2:
+                ca, cb = st.columns(2)
+                left_id = ca.selectbox("Compare track A", track_ids,
+                                       key=f"tf_{p.id}_music_compare_a")
+                right_id = cb.selectbox("Compare track B", track_ids,
+                                        index=min(1, len(track_ids) - 1),
+                                        key=f"tf_{p.id}_music_compare_b")
+                if st.button("Compare two tracks", key=f"tf_{p.id}_music_compare"):
+                    left = next(track for track in tracks if track["track_id"] == left_id)
+                    right = next(track for track in tracks if track["track_id"] == right_id)
+                    st.json(ai_music_director.compare_tracks(left, right))
+        st.caption("Uploaded and manually licensed music is handled separately and is not added to AI uniqueness records.")
     m1, m2 = st.columns(2)
     with m1:
         setting(p, "music_mood", "select", "Music mood", options=["auto"] + cinema.MUSIC_MOODS,
@@ -2407,16 +3854,32 @@ def page_audio() -> None:
             with st.spinner(f"Composing a {mood} score…"):
                 out = config.CACHE_DIR / "audio" / f"preview_{mood}_{seed}.wav"
                 try:
+                    identity = p.data.get("original_music")
+                    brief = dict(identity) if identity else ai_music_director.create_music_brief(p)
                     if s.get("local_music_generator") == "acestep":
                         generated = audio.generate_ace_music(
-                            out, 24.0, mood, prompt=f"Instrumental {mood} documentary score", seed=seed,
+                            out, 24.0, mood, prompt=brief["prompt"], seed=seed,
                         )
+                        provider = "ACE-Step 1.5"
+                        model = "ACE-Step 1.5"
                     else:
                         generated = audio.build_music(
                             out, 24.0, mood, [(0, 8, "calm"), (8, 16, "build"), (16, 24, "climax")],
                             seed=seed,
                         )
+                        provider = "built-in-procedural"
+                        model = "TubeForge harmonic-sequencer"
+                    candidate = ai_music_director.analyze_audio(generated)
+                    candidate["metadata"] = ai_music_director.metadata_fingerprint(brief)
+                    candidate["project_id"] = p.id
+                    uniqueness = ai_music_director.check_uniqueness(
+                        candidate, float(s.get("music_uniqueness_threshold", 0.82)),
+                    )
                     st.session_state["tf_prev_score"] = str(generated)
+                    st.caption(
+                        f"{provider} · {model} · "
+                        f"{'uniqueness check clear' if uniqueness['approved'] else 'similarity warning'}"
+                    )
                 except Exception as exc:
                     st.error(f"Could not preview the selected score generator: {exc}")
         if st.session_state.get("tf_prev_score") and Path(st.session_state["tf_prev_score"]).exists():
@@ -2571,6 +4034,37 @@ def page_render() -> None:
         return
     running = _running(p)
     s = p.settings
+    with st.expander("✨ Professional cinematic enhancement", expanded=False):
+        preset = st.selectbox(
+            "Enhancement preset", list(advanced_features.ENHANCEMENT_PRESETS),
+            key=f"tf_{p.id}_advanced_enhancement_preset",
+        )
+        if preset != s.get("advanced_enhancement_preset", "Natural cinematic"):
+            s["advanced_enhancement_preset"] = preset
+            p.save()
+        enabled = st.toggle(
+            "Enable enhancement for this render",
+            value=bool(s.get("advanced_enhancement_enabled", False)),
+            key=f"tf_{p.id}_advanced_enhancement_enabled",
+            disabled=running,
+        )
+        if enabled != bool(s.get("advanced_enhancement_enabled", False)):
+            s["advanced_enhancement_enabled"] = enabled
+            p.save()
+        try:
+            spec = advanced_features.enhancement_filter(preset)
+            st.caption(
+                f"Preview filter: {spec['ffmpeg_filter']} · "
+                "Native resolution is retained unless the optional Vulkan upscaler is installed."
+            )
+            tools = render.detect_vulkan_tools()
+            st.caption(
+                "Optional Vulkan: "
+                f"Real-ESRGAN {'available' if tools['realesrgan'] else 'not found'} · "
+                f"RIFE {'available' if tools['rife'] else 'not found'}"
+            )
+        except ValueError as exc:
+            st.error(str(exc))
     out = p.data.get("outputs") or {}
     _visual_qa_panel(p)
     audit = jobs.monetization_audit(p)
@@ -2581,6 +4075,46 @@ def page_render() -> None:
                      hide_index=True, width="stretch")
         st.caption("Audio measurements are configuration targets here; verify the final file with loudness analysis "
                    "before publishing.")
+    with st.expander("🎚️ Soundtrack mastering & stems", expanded=False):
+        master_mix = out.get("master_mix")
+        if master_mix and Path(master_mix).is_file():
+            try:
+                mastering = ai_music_director.analyze_mastering(
+                    Path(master_mix), float(s.get("loudness", -14.0)),
+                )
+                st.caption(
+                    f"Master: {mastering['status']} · "
+                    f"{mastering['checks']['rms_db']} dB RMS · "
+                    f"{mastering['checks']['peak_headroom_db']} dB peak headroom"
+                )
+                for issue in mastering["issues"]:
+                    st.warning(issue)
+                st.audio(master_mix)
+            except (RuntimeError, OSError, ValueError) as exc:
+                st.warning(f"Technical mastering preview unavailable: {exc}")
+        stems = [
+            ("narration_stem", "Narration"),
+            ("music_sfx_stem", "Music + SFX"),
+            ("master_mix", "Master mix"),
+        ]
+        available = [(key, label) for key, label in stems
+                     if out.get(key) and Path(out[key]).is_file()]
+        if available:
+            cols = st.columns(len(available))
+            for col, (key, label) in zip(cols, available):
+                path = out[key]
+                with open(path, "rb") as fh:
+                    col.download_button(
+                        f"⬇️ {label}",
+                        fh,
+                        file_name=Path(path).name,
+                        mime="audio/wav",
+                        key=f"tf_{p.id}_download_{key}",
+                    )
+        st.caption(
+            "Instrument stems are available only when a tested model returns them or a tested separation "
+            "workflow creates them. Current narration and music+SFX exports are real mixed stems."
+        )
     if out.get("video") and Path(out["video"]).exists():
         st.markdown(f"### 🎉 {_esc(plan.title if plan else 'Your film')}")
         v1, v2 = st.columns([3, 1])
@@ -2825,6 +4359,21 @@ def page_render() -> None:
             options=["360p", "480p", "720p", "768p", "1080p", "2K", "4K"])
     setting(p, "paid_video_budget_usd", "number", "Per-project paid-video budget (USD)",
             min_value=0.0, max_value=10000.0, step=0.25)
+    daily_video_budget = cache.video_daily_budget()
+    updated_daily_budget = st.number_input(
+        "Shared daily video-generation budget (USD)",
+        min_value=0.0, max_value=10000.0, step=0.25, value=float(daily_video_budget),
+        key="tf_global_daily_video_budget",
+        help="Applies across projects on this machine (UTC day). Set to 0 to block paid generation.",
+        disabled=running,
+    )
+    if updated_daily_budget != daily_video_budget:
+        cache.set_video_daily_budget(updated_daily_budget)
+    if s.get("allow_remote_comfy"):
+        setting(p, "remote_comfy_estimate_usd", "number",
+                "Estimated cost per remote ComfyUI candidate (USD)",
+                min_value=0.0, max_value=10000.0, step=0.25,
+                help="Enter a conservative estimate for your remote GPU service; 0 means no paid remote request.")
     eligible_scenes = [sc for sc in (plan.scenes if plan else [])
                        if sc.is_hero_scene and sc.source == "ai_video"]
     estimate_count = len(eligible_scenes)
@@ -2842,8 +4391,14 @@ def page_render() -> None:
     m1, m2, m3 = st.columns(3)
     m1.metric("Eligible hero clips", estimate_count)
     m2.metric("Visible estimate", f"${estimate_usd:.3f}" if estimate_usd is not None else "Unknown")
-    m3.metric("Budget remaining",
+    m3.metric("Project budget remaining",
               f"${max(0.0, float(s.get('paid_video_budget_usd', 0.0)) - float(s.get('paid_video_spent_usd', 0.0))):.3f}")
+    daily_usage = cache.usage_today()
+    st.caption(
+        f"Daily video spend: ${float(daily_usage.get('video_usd', 0.0) or 0.0):.3f} / "
+        f"${cache.video_daily_budget():.3f} "
+        "(shared machine budget, UTC). Free local ComfyUI requests are tracked as zero-cost."
+    )
     if estimate_count and estimate_usd is None:
         st.warning("No request will run until pricing can be estimated from the selected model.")
     if estimate_usd is not None and estimate_usd > float(s.get("paid_video_budget_usd", 0.0)):
@@ -2862,6 +4417,10 @@ def page_render() -> None:
             options=list(comfyui_bridge.preset_labels("lipsync")),
             format_func=lambda key: comfyui_bridge.preset_labels("lipsync")[key])
     setting(p, "comfyui_lipsync_workflow_json", "text", "Hero lip-sync API workflow path")
+    setting(p, "comfyui_video_edit_preset", "select", "Video edit / outpainting / motion profile",
+            options=list(comfyui_bridge.preset_labels("video_edit")),
+            format_func=lambda key: comfyui_bridge.preset_labels("video_edit")[key])
+    setting(p, "comfyui_video_edit_workflow_json", "text", "Video edit API workflow path")
     st.caption("Profiles patch exported ComfyUI API workflows; install the named model locally and export a matching "
                "API workflow. No model weights or non-commercial checkpoints are bundled.")
     setting(p, "allow_remote_comfy", "toggle",

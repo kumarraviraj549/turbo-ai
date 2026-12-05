@@ -5,7 +5,7 @@ import urllib.request
 from pathlib import Path
 from unittest.mock import patch
 
-from tubeforge import alignment, jobs, planner, video, youtube_upload, render, quality
+from tubeforge import alignment, comfyui_bridge, jobs, planner, video, youtube_upload, render, quality
 from tubeforge.http import ProviderError
 
 
@@ -94,6 +94,44 @@ class StudioProPhaseTests(unittest.TestCase):
             bad.write_text("[]", encoding="utf-8")
             with self.assertRaises(video.VideoGenError):
                 video.import_comfy_workflow(bad)
+
+    def test_comfy_profiles_are_loaded_from_the_preset_manifest(self):
+        manifest_path = Path(__file__).resolve().parents[1] / "assets" / "comfy_workflows" / "presets.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(comfyui_bridge.PRESETS, manifest["presets"])
+        self.assertEqual(
+            comfyui_bridge.preset_labels("video"),
+            {key: value["label"] for key, value in manifest["presets"].items()
+             if value["kind"] == "video"},
+        )
+
+    def test_comfy_prompt_replacement_updates_positive_but_not_negative_conditioning(self):
+        workflow = {
+            "1": {"class_type": "CLIPTextEncode", "inputs": {"text": "old positive"}},
+            "2": {"class_type": "CLIPTextEncode", "inputs": {"text": "keep negative"}},
+            "3": {"class_type": "KSampler", "inputs": {
+                "positive": ["1", 0], "negative": ["2", 0],
+            }},
+        }
+        prepared = comfyui_bridge._replace_prompt(workflow, "new cinematic prompt")
+        self.assertEqual(prepared["1"]["inputs"]["text"], "new cinematic prompt")
+        self.assertEqual(prepared["2"]["inputs"]["text"], "keep negative")
+        self.assertEqual(workflow["1"]["inputs"]["text"], "old positive")
+
+    def test_comfy_prompt_replacement_preserves_negative_fields_and_rejects_ambiguous_workflows(self):
+        workflow = {"1": {"class_type": "WanVideoTextEncode", "inputs": {
+            "positive_prompt": "old positive", "negative_prompt": "keep negative",
+        }}}
+        prepared = comfyui_bridge._replace_prompt(workflow, "new prompt")
+        self.assertEqual(prepared["1"]["inputs"], {
+            "positive_prompt": "new prompt", "negative_prompt": "keep negative",
+        })
+        ambiguous = {
+            "1": {"class_type": "CLIPTextEncode", "inputs": {"text": "first"}},
+            "2": {"class_type": "CLIPTextEncode", "inputs": {"text": "second"}},
+        }
+        with self.assertRaisesRegex(ValueError, "cannot safely identify"):
+            comfyui_bridge._replace_prompt(ambiguous, "new prompt")
 
     def test_comfy_routes_use_documented_prompt_and_history_paths(self):
         with patch.object(video, "request") as request:

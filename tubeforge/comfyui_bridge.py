@@ -15,14 +15,64 @@ from PIL import Image
 from . import http, video
 
 PRESETS = {
-    "wan22_video": {"label": "Wan 2.2 video", "kind": "video"},
-    "kandinsky60_video": {"label": "Kandinsky 6.0 video", "kind": "video"},
-    "ltx25_video": {"label": "LTX-2.5 video", "kind": "video"},
-    "flux_kontext_edit": {"label": "FLUX Kontext surgical edit", "kind": "image_edit"},
-    "qwen_image_edit": {"label": "Qwen-Image-Edit surgical edit", "kind": "image_edit"},
-    "musetalk_lipsync": {"label": "MuseTalk hero lip-sync", "kind": "lipsync"},
-    "latentsync16_lipsync": {"label": "LatentSync 1.6 hero lip-sync", "kind": "lipsync"},
+    **json.loads(
+        (Path(__file__).resolve().parent.parent / "assets" / "comfy_workflows" / "presets.json")
+        .read_text(encoding="utf-8")
+    )["presets"]
 }
+
+_POSITIVE_INPUTS = {"positive", "positive_prompt"}
+_NEGATIVE_INPUTS = {"negative", "negative_prompt"}
+
+
+def _replace_prompt(workflow: dict, prompt: str) -> dict:
+    updated = copy.deepcopy(workflow)
+    candidates = {}
+    for node_id, node in updated.items():
+        inputs = node.get("inputs") if isinstance(node, dict) else None
+        if not isinstance(inputs, dict):
+            continue
+        class_type = str(node.get("class_type", "")).casefold()
+        if not any(marker in class_type for marker in ("textencode", "prompt", "wan", "qwen")):
+            continue
+        prompt_inputs = [
+            key for key, value in inputs.items()
+            if isinstance(value, str)
+            and any(token in str(key).casefold() for token in ("text", "prompt"))
+            and not any(token in str(key).casefold() for token in _NEGATIVE_INPUTS)
+        ]
+        if prompt_inputs and "negative" not in class_type and "negative" not in str(node_id).casefold():
+            candidates[str(node_id)] = (inputs, prompt_inputs)
+
+    positive_ids, negative_ids = set(), set()
+    for node in updated.values():
+        inputs = node.get("inputs") if isinstance(node, dict) else None
+        if not isinstance(inputs, dict):
+            continue
+        for key, value in inputs.items():
+            if not isinstance(value, (list, tuple)) or not value:
+                continue
+            linked_id = str(value[0])
+            if str(key).casefold() in _POSITIVE_INPUTS:
+                positive_ids.add(linked_id)
+            elif str(key).casefold() in _NEGATIVE_INPUTS:
+                negative_ids.add(linked_id)
+
+    selected = positive_ids.intersection(candidates)
+    if not selected:
+        selected = set(candidates).difference(negative_ids)
+    if not selected:
+        raise ValueError("ComfyUI workflow has no recognizable positive text input to patch.")
+    if len(selected) > 1 and not positive_ids:
+        raise ValueError(
+            "ComfyUI workflow has multiple text inputs but no positive conditioning link; "
+            "cannot safely identify the positive prompt."
+        )
+    for node_id in selected:
+        inputs, prompt_inputs = candidates[node_id]
+        for key in prompt_inputs:
+            inputs[key] = prompt
+    return updated
 
 
 def content_key(*parts) -> str:
@@ -66,24 +116,6 @@ def prepare_video_workflow(preset: str, workflow_path: Path, prompt: str) -> dic
     return _replace_prompt(load_profile(preset, workflow_path), prompt.strip())
 
 
-def _replace_prompt(workflow: dict, prompt: str) -> dict:
-    updated = copy.deepcopy(workflow)
-    candidates = []
-    for node_id, node in updated.items():
-        inputs = node.get("inputs") if isinstance(node, dict) else None
-        if not isinstance(inputs, dict):
-            continue
-        class_type = str(node.get("class_type", "")).casefold()
-        if "text" in inputs and any(marker in class_type for marker in ("textencode", "prompt", "wan", "qwen")):
-            if "negative" not in class_type:
-                candidates.append((node_id, inputs))
-    if not candidates:
-        raise ValueError("ComfyUI workflow has no recognizable positive text input to patch.")
-    for _, inputs in candidates:
-        inputs["text"] = prompt
-    return updated
-
-
 def _upload_input(base_url: str, path: Path) -> str:
     path = Path(path)
     if not path.is_file():
@@ -111,6 +143,13 @@ def _patch_media(workflow: dict, media_name: str, media_kind: str) -> dict:
         "image": ("loadimage", "loadimagemask", "image"),
         "video": ("loadvideo", "videopath", "video"),
         "audio": ("loadaudio", "audiopath", "audio"),
+        "mask": ("loadimage", "loadimagemask", "mask"),
+    }[media_kind]
+    fallback_key = {
+        "image": "image",
+        "video": "video",
+        "audio": "audio",
+        "mask": "image",
     }[media_kind]
     changed = False
     for node in updated.values():
@@ -120,7 +159,8 @@ def _patch_media(workflow: dict, media_name: str, media_kind: str) -> dict:
         inputs = node["inputs"]
         keys = [key for key in inputs if any(token in str(key).casefold() for token in allowed[1:])]
         if any(token in class_type for token in allowed[:1]) and not keys:
-            keys = ["image" if media_kind == "image" else "video" if media_kind == "video" else "audio"]
+            if fallback_key in inputs:
+                keys = [fallback_key]
         for key in keys:
             if isinstance(inputs.get(key), (str, type(None))):
                 inputs[key] = media_name
@@ -190,6 +230,41 @@ def generate_surgical_edit(base_url: str, preset: str, workflow_path: Path, sour
     except (OSError, ValueError) as exc:
         temporary.unlink(missing_ok=True)
         raise RuntimeError("ComfyUI surgical edit returned an invalid image.") from exc
+    temporary.replace(out_path)
+    return out_path
+
+
+def generate_video_edit(base_url: str, preset: str, workflow_path: Path, source_video: Path,
+                       prompt: str, out_path: Path, mask_image: Optional[Path] = None,
+                       should_cancel=None, allow_remote: bool = False) -> Path:
+    """Run an explicitly exported video-edit/outpainting/motion ComfyUI workflow."""
+    if PRESETS.get(preset, {}).get("kind") != "video_edit":
+        raise ValueError("Select a video object-edit, outpainting, or motion-control preset.")
+    out_path = Path(out_path)
+    if out_path.is_file() and out_path.stat().st_size:
+        return out_path
+    base_url = validate_endpoint(base_url, allow_remote)
+    workflow = _replace_prompt(load_profile(preset, workflow_path), prompt.strip())
+    workflow = _patch_media(workflow, _upload_input(base_url, source_video), "video")
+    if mask_image is not None:
+        workflow = _patch_media(workflow, _upload_input(base_url, Path(mask_image)), "mask")
+    item, _ = _first_output(base_url, workflow, ("videos", "gifs"), should_cancel=should_cancel)
+    data = _download_output(base_url, item)
+    if len(data) < 10_000:
+        raise RuntimeError("ComfyUI video edit returned an empty or incomplete output.")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = out_path.with_name(out_path.stem + ".part.mp4")
+    source_path = out_path.with_name(out_path.stem + ".source" + Path(str(item["filename"])).suffix)
+    source_path.write_bytes(data)
+    completed = subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-i", str(source_path), "-c:v", "libx264",
+         "-c:a", "aac", "-movflags", "+faststart", str(temporary)],
+        capture_output=True, text=True, timeout=600, check=False,
+    )
+    source_path.unlink(missing_ok=True)
+    if completed.returncode or not temporary.is_file() or temporary.stat().st_size < 10_000:
+        temporary.unlink(missing_ok=True)
+        raise RuntimeError(f"Could not normalize ComfyUI video output: {completed.stderr[-300:]}")
     temporary.replace(out_path)
     return out_path
 

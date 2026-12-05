@@ -44,6 +44,30 @@
       "kind": "lipsync",
       "workflow_required": true,
       "model_family": "LatentSync 1.6"
+    },
+    "video_object_edit": {
+      "label": "Video object edit / inpaint",
+      "kind": "video_edit",
+      "workflow_required": true,
+      "model_family": "Compatible video inpainting workflow"
+    },
+    "video_outpaint": {
+      "label": "Video outpainting",
+      "kind": "video_edit",
+      "workflow_required": true,
+      "model_family": "Compatible video outpainting workflow"
+    },
+    "motion_control": {
+      "label": "Trajectory / motion control",
+      "kind": "video_edit",
+      "workflow_required": true,
+      "model_family": "Compatible motion-conditioned workflow"
+    },
+    "performance_animation": {
+      "label": "Performance / pose transfer",
+      "kind": "lipsync",
+      "workflow_required": true,
+      "model_family": "Compatible pose, expression and lip-sync workflow"
     }
   }
 }

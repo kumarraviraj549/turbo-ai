@@ -15,6 +15,7 @@ streamlit run app.py
 
 For a new environment or after dependency updates, install requirements once with
 `.\venv\Scripts\python.exe -m pip install -r requirements.txt`.
+Run the mocked regression suite with `.\venv\Scripts\python.exe -m unittest discover -s tests`.
 
 When exposing the app on a network (including the Docker image, which binds to `0.0.0.0`), set a strong
 `APP_PASSWORD` environment variable. Startup is blocked if a public/network binding has no password; loopback
@@ -44,6 +45,23 @@ Pollinations requests may be metered, depending on the provider account.
 Paid hosted video is **off by default** and is available only as an explicit opt-in for eligible hero scenes; it can
 incur provider charges. Original motion uses a generated still with local camera/parallax animation; it is not
 semantic AI-generated character motion. The active application is the Cinematic AI Studio.
+
+## Advanced studio workflows
+
+The Storyboard, Timeline & Look, Character and Render pages include reviewable controls for:
+
+- preserved object-edit versions and FFmpeg-compatible edit fallbacks;
+- saved motion-path templates and keyframe previews;
+- subject-aware aspect-ratio outpaint fallbacks using crop and pad, rather than stretching;
+- consent-aware performance-animation planning and compatible MuseTalk/LatentSync workflows;
+- conversational multi-clip edit plans with original clips retained until approval;
+- visual-continuity cache fingerprints and explicit heuristic evidence;
+- synchronized-audio reports and stem-aware final mixing;
+- opt-in cinematic enhancement presets using FFmpeg, with optional Vulkan tools detected at render time.
+
+AI workflows are workflow-backed: TubeForge advertises an operation only when the selected ComfyUI API workflow
+exposes compatible inputs. Unsupported operations show an alternative such as the FFmpeg fallback or local
+camera/compositing path; no model capability is inferred merely from a preset name.
 
 Free-service quotas, availability, and terms still apply. The Cloudflare reservation covers this app's usage only;
 other workloads using the same account can consume its daily allowance, so use a separate free-tier account with
@@ -123,6 +141,69 @@ instructs the model not to reproduce protected characters, logos, or distinctive
 shows prompts for hook/climax scenes, accepts external MP4 clips, and extracts their final frame for continuity.
 Attached hero clips are normalized and substituted during assembly. Optional ComfyUI settings are checked on
 Providers; unavailable ComfyUI does not block the existing local motion path.
+
+## AI video generation, routing, and versions
+
+Storyboard scenes now include an **AI video generation** panel. It shapes the scene prompt from camera movement,
+shot size, angle, lens, lighting, weather, time of day, subject/environment motion, visual style, and palette. The
+panel accepts first/last frames and typed character, environment, object, style, and composition references, plus
+duration, resolution, aspect ratio, frame rate, motion intensity, negative prompt, and seed. Cinematic presets
+include Hollywood, documentary, nature, action, thriller, science fiction, historical, fantasy, horror, commercial,
+anime, and photorealistic storytelling.
+
+The shared request schema covers text-to-video, image/first-frame-to-video, first/last-frame guidance, multiple
+references, video-to-video, variations, continuation, prompt regeneration, and storyboard scenes. Providers expose
+only modes their selected model or imported workflow appears to support. ComfyUI capability reporting inspects the
+API workflow's actual inputs; a preset label does **not** prove that model weights or custom nodes are installed.
+Unsupported reference types or generation modes are rejected with an explanation instead of being silently dropped.
+
+### Provider setup and routing
+
+1. Install ComfyUI and a compatible video model/workflow yourself. Export the workflow in ComfyUI's API format,
+   then set the endpoint, workflow JSON path, and matching video profile under **Render & Export → ComfyUI & manual
+   Flow**. The workflow must expose recognizable prompt inputs; image/video conditioning requires matching loader
+   inputs. TubeForge does not download model weights.
+2. The generation panel discovers the configured ComfyUI workflow and, when selected in project settings, the
+   OpenRouter model metadata. Configure `OPENROUTER_API_KEY` through `.env` only for optional hosted video. Model
+   availability and pricing are provider-controlled and can change.
+3. **Free** prefers compatible local ComfyUI and can use a hosted model only when the current catalogue explicitly
+   marks it zero-priced (for example, a `:free` model with zero-priced video SKUs); a configured OpenRouter key is
+   still required. Hosted free-tier availability and rate limits can change. **Automatic** uses compatible local or
+   currently zero-priced hosted models and never falls through to a paid service. If neither is available, use the
+   manual Flow prompt pack, import a clip, or use the existing local still-animation/FFmpeg path.
+4. **Premium** requires the project paid-video opt-in, a known positive estimate, an explicit per-generation
+   approval, and both daily and project USD budgets. The daily budget is shared across projects on this machine
+   (UTC day); set it to `0` to block paid generation. Remote ComfyUI is treated as potentially billable and requires
+   an operator-supplied per-candidate estimate. Estimates are safeguards, not provider quotes; actual usage is
+   recorded separately.
+5. Google Flow remains manual: export/copy the scene pack, generate in Flow yourself, then upload the resulting
+   MP4 in the Hero Clips Drawer. TubeForge does not scrape or automate the consumer interface.
+
+Each generated or imported clip is saved as a distinct candidate/version with provider, model/profile, prompt,
+references, seed, parameters, estimate, usage, and timestamp. Preview candidates, compare them, approve one as the
+scene's timeline clip, keep other approved alternatives, or restore a prior version. Failed generation leaves the
+active clip intact. Imported source media is retained beside its normalized MP4. Approved clips feed the existing
+scene render, transitions, voice/audio mix, captions, colour treatment, final render, and timeline export.
+
+## Original soundtrack composition and uniqueness
+
+The Audio page builds a project-specific music brief from the plan, scenes, narration, genre, duration,
+intended audience, visual style and ending. It offers professional style combinations, natural-language
+direction, tempo/key/arrangement controls, scene-aware sections, and preview candidates. Existing
+built-in procedural composition and the explicitly configured local ACE-Step 1.5 service remain supported;
+seed variation alone is never presented as proof of uniqueness.
+
+Approved AI tracks are recorded in `output/music_uniqueness.json` with exact audio hashes, perceptual
+fingerprints, melodic/harmonic/rhythm metadata, provider/model, project association and creation date.
+Uniqueness checks reject exact duplicates, likely perceptual matches and metadata matches above the
+configurable threshold. Rejected candidates are regenerated with changed key, tempo, rhythm, chord and
+instrumentation characteristics. These are transparent heuristic checks, not a mathematical uniqueness
+guarantee or proof that a composition is unprotected.
+
+Uploaded/licensed music is handled separately and is not registered as AI-generated material. The app stores
+provider-license acknowledgements and warns that commercial-use rights must be verified for ACE-Step and
+manually licensed uploads. Instrument stems are exported only when a model or tested separation workflow
+actually returns them; the normal export includes real narration and music/SFX stems.
 
 ## Shorts, publishing pack and provider checks
 
@@ -266,7 +347,9 @@ otherwise noted.
   YouTube title/description, and comma-separated tags.
 - Create and edit characters (role, appearance, personality, and dialogue voice), upload or generate reference
   images, and keep character names synchronized with scene references when renamed.
-- Edit named environments and their visual descriptions.
+- Edit the Character Bible's physical details and wardrobe, and maintain named Environment and recurring Object
+  bibles with visual anchors and uploaded/generated reference images. Renaming a character, location, or prop
+  updates its storyboard references.
 - Assign a procedural motion-graphic template to selected scenes from the Story page.
 - Generated titles, tags, facts, stories, and dialogue can be inaccurate or generic. Treat them as editable drafts.
 
@@ -292,8 +375,19 @@ otherwise noted.
   controls help with larger storyboards.
 - The Hero Clips Drawer provides clean prompts for hook/climax scenes, accepts externally created clips, and can
   extract the final frame for continuity review. Imported clips are normalized during assembly.
+- Each scene's AI-video panel provides cinematic controls, reference inputs, provider-capability-aware modes,
+  free/automatic/premium routing, cost/budget checks, background generation, and immutable candidate approval.
 - Scene consistency is aided by repeated character descriptions, locked references, and deterministic seeds; image
   models can still vary faces, hands, props, and fine details between shots.
+- The **AI Film Director** drafts bounded, structured shot and production proposals from the story, adjacent scenes,
+  bibles, approved clips, and audio cues. Text-provider use requires a separate consent checkbox; proposals never
+  trigger image/video generation. Select and approve individual actions before they update the storyboard.
+- The Director's continuity review checks storyboard metadata and reference-file availability. It does not use
+  face recognition or a semantic video model. A preceding approved clip's final frame can be extracted explicitly
+  and added as the next scene's first-frame reference.
+- Environment and Object Bible entries can generate a reference image through the configured image engine. A
+  separate confirmation is required for each request; provider availability, local model installation, and any
+  metered image-service billing still depend on the selected engine.
 
 ### Timeline & Look: pacing, per-scene edits, and global finish
 
@@ -303,7 +397,10 @@ otherwise noted.
 - Edit scene title/source/engine/motion preset/duration/camera/transition/atmosphere/music cue/SFX/ambience in a
   table, then apply edits. Per-scene Storyboard controls expose more detailed prompt and visual controls.
 - Run local visual QA for missing, low-detail, undersized, near-duplicate frames, and recurring characters without
-  reference images. QA is a warning tool, not a semantic review or a guarantee of visual quality.
+  reference images. The explicit Timeline QA action also samples available scene clips for decode, blur, repeated
+  frames, and large brightness changes, then caches the report until its media inputs change. These low-confidence
+  heuristics can flag intentional static shots, soft focus, or cuts; they are a warning tool, not semantic analysis,
+  face recognition, or a guarantee of visual quality.
 - Set channel watermark/position, global grade and atmosphere, camera intensity, grain, bloom, vignette, depth of
   field, halation, chromatic aberration, sharpening, letterbox, title card, film gate weave, and camera resampling.
 - Choose burned-in subtitle style, caption word grouping, per-scene or global transitions, and optional kinetic
@@ -353,7 +450,8 @@ otherwise noted.
 - Run pre-render checks, free local visual QA, and an optional post-render render inspection. The monetization and
   quality audit is non-blocking and does not grant monetization approval.
 - Configure image engine/fallbacks, stock fallback, negative prompt, optional paid-video controls, ComfyUI
-  endpoint/workflow, strict loudness gate, and explicit handling for assets whose license is unknown.
+  endpoint/workflow, daily and project video budgets, strict loudness gate, and explicit handling for assets whose
+  license is unknown.
 - Configure opening/end cards, subscribe CTA, Shorts/Reels teaser, transition whooshes, thumbnail variants, and
   output settings. Prepare visuals/voices separately or render the final film.
 - Export the main video, thumbnail variants, optional 9:16 teaser, subtitles, YouTube metadata, alignment, and a
