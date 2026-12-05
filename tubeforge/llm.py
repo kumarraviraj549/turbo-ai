@@ -5,7 +5,7 @@ outages or invalid JSON, and backends with fatal errors (bad key, no credits) ar
 import json
 import re
 import threading
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 from . import cache, config
 from .http import ProviderError, breaker_reason, quota_cooldown, request, trip_breaker
@@ -242,13 +242,18 @@ def complete_json(
     preferred_openrouter: str = "",
     use_cache: bool = True,
     timeout: float = 150,
+    provider_order: Optional[Sequence[str]] = None,
 ) -> Tuple[object, str]:
     """Returns (parsed_json, "provider/model"). `validate` may transform the data or raise to reject it."""
-    order = list(TASK_ORDER.get(task, TASK_ORDER["fast"]))
+    order = list(provider_order) if provider_order is not None else list(TASK_ORDER.get(task, TASK_ORDER["fast"]))
+    if any(provider not in _CALLERS for provider in order):
+        raise ValueError("provider_order contains an unknown provider.")
     if start_provider in order:
         order.remove(start_provider)
         order.insert(0, start_provider)
-    key = cache.cache_key("llm", task, system, user, max_tokens, preferred_openrouter)
+    key_parts = ("llm", task, system, user, max_tokens, preferred_openrouter)
+    key = cache.cache_key(*key_parts, "provider_order", tuple(order)) if provider_order is not None \
+        else cache.cache_key(*key_parts)
     if use_cache:
         hit = cache.get_json("llm", key)
         if hit is not None:

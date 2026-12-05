@@ -17,6 +17,15 @@ For a new environment or after dependency updates, install requirements once wit
 `.\venv\Scripts\python.exe -m pip install -r requirements.txt`.
 Run the mocked regression suite with `.\venv\Scripts\python.exe -m unittest discover -s tests`.
 
+### Platform export presets
+
+Render & Export → **Export Presets** prepares local MP4s and metadata for YouTube, YouTube Shorts, TikTok,
+Instagram Reels, Facebook, X, and LinkedIn. Exports are advisory-prechecked, cached by their media/settings
+inputs, and included in project packages under `exports/<preset-id>/`; they are never posted automatically.
+Preset definitions and review dates are in `tubeforge/export_presets.v1.json`. To add a preset, add a unique
+entry there with the required schema fields, dimensions that match its aspect ratio, and a `last_reviewed`
+date. The Pydantic schema validates the file at load time. Platform limits change; verify them independently.
+
 When exposing the app on a network (including the Docker image, which binds to `0.0.0.0`), set a strong
 `APP_PASSWORD` environment variable. Startup is blocked if a public/network binding has no password; loopback
 development runs do not require one.
@@ -294,6 +303,36 @@ Chatterbox requires both the project's local reference WAV and the Audio-page pe
 loopback-only REST bridges are selected with `QWEN3_TTS_URL`, `DIA_TTS_URL`, or `CHATTERBOX_URL`; local music and
 foley bridges use `ACESTEP_URL` and `MMAUDIO_URL`. Each bridge must provide its own compatible `/generate` endpoint;
 no model weights or hosted-service keys are bundled.
+
+### Localize a finished project
+
+Use **Dashboard → Localize this finished project** to create a linked child in another language. The child keeps
+the source project unchanged, reuses visual inputs and music by hard link (or copy where links are unavailable),
+and stores its narration, dialogue, alignment, subtitles, and metadata separately. Scene IDs and character/speaker
+names are retained. The source-language SRT/VTT can optionally be copied into the child and included in its project
+ZIP.
+
+Translation runs only after clicking **Create machine-translation draft**. The free-only route uses configured
+OpenRouter `:free` models and never falls through to Gemini or Groq; it requires internet/provider access and is not
+an offline translation engine. The optional automatic route can use metered providers and requires an explicit
+approval. Review and edit the side-by-side draft, including YouTube metadata, before approving it; machine
+translation is a draft and no accuracy claim is made.
+
+After approval, choose target-language voices and review the estimate. English supports local Kokoro; optional
+Qwen3-TTS/Dia loopback bridges are local when configured; Sarvam and Groq Orpheus are hosted and require explicit
+metered-use approval. Edge TTS is online, draft-only, and separately acknowledged. Character voices are selected
+from the target-language engine's available voices; voice cloning is not used. Word alignment uses local
+CPU faster-whisper only. The UI warns about missing font glyphs, long silence, narration beyond the 30-second
+scene limit, and Arabic shaping when RAQM is unavailable. RTL shaping and platform-specific font rendering may
+still need manual review.
+
+Supported target languages are English, Hindi, Spanish, French, German, Portuguese, Italian, Japanese, Korean,
+Chinese, Arabic, Russian, Turkish, Bengali, Tamil, and Indonesian. Kokoro is English-only; Edge voices are listed
+for all supported languages as draft TTS; Sarvam supports Hindi and English; Groq Orpheus supports English.
+Configured Qwen3-TTS/Dia bridges are offered as local choices, but their actual language coverage depends on the
+user-installed model. faster-whisper is run locally with a language hint for these targets; language/model
+accuracy varies. Localized projects are grouped under their source project and can be exported using the standard
+project ZIP; this flow does not publish or upload videos.
 
 The **Local B-Roll Vault** indexes user-selected media under `output/vault/` by content hash and searches its local
 tags before stock providers. Keyword search works without extra packages. Semantic image matching is opt-in and

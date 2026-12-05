@@ -27,7 +27,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import advanced_features, ai_music_director, alignment, audio, cache, cinema, comfyui_bridge, images, otio_export, planner, procedural, quality, render, timeline_qa, tts, video, video_generation
+from . import advanced_features, ai_music_director, alignment, audio, cache, cinema, comfyui_bridge, export_presets, images, otio_export, planner, procedural, quality, render, timeline_qa, tts, video, video_generation
 from .config import STUDIO_ROOT
 from workers import blender_worker, manim_worker
 
@@ -859,7 +859,10 @@ def list_projects() -> List[Dict[str, Any]]:
                     "updated": d.get("updated", 0), "scenes": len(plan.get("scenes") or []),
                     "status": (d.get("job") or {}).get("status", "idle"),
                     "final": (d.get("outputs") or {}).get("video", ""),
-                    "thumb": (d.get("outputs") or {}).get("thumbnail", "")})
+                    "thumb": (d.get("outputs") or {}).get("thumbnail", ""),
+                    "source_project_id": d.get("source_project_id", ""),
+                    "target_language": d.get("target_language", ""),
+                    "source_language": (d.get("settings") or {}).get("language", "English")})
     return sorted(out, key=lambda x: -x["updated"])
 
 
@@ -933,6 +936,16 @@ def render_size(s: Dict[str, Any]) -> Tuple[int, int, Tuple[int, int]]:
         w, h = cinema.frame_size(s["aspect"], "1440p 2K")
         return w, h, final
     return final[0], final[1], final
+
+
+def auto_scale_scene_durations(plan: planner.CinematicPlan, target_duration: float) -> None:
+    """Scale scene durations proportionally while preserving the renderer's 2–30s bounds."""
+    if not plan.scenes:
+        return
+    current_total = sum(max(0.0, float(scene.duration or 0.0)) for scene in plan.scenes)
+    scale = max(0.0, float(target_duration)) / max(1.0, current_total)
+    for scene in plan.scenes:
+        scene.duration = round(max(2.0, min(30.0, float(scene.duration or 0.0) * scale)), 1)
 
 
 def aspect_ratio_str(s: Dict[str, Any]) -> str:
@@ -1618,7 +1631,8 @@ def ensure_voice(p: Project, sc: planner.Scene, log: Callable[[str], None]) -> L
         return []
     parts = voice_parts(p, sc)
     engine = s.get("voice_engine", "kokoro")
-    fp = _fp("voice", parts, engine, s["voice_speed"], s["voice_pitch"], sc.emotion)
+    fp = _fp("voice", parts, engine, s["voice_speed"], s["voice_pitch"], sc.emotion,
+             s.get("language") if p.data.get("localization") else "")
     if st.get("voice_fp") == fp and all(Path(x["path"]).exists() for x in st.get("voice_parts", [])):
         return st["voice_parts"]
     out_parts, cursor = [], 0.0
@@ -1628,6 +1642,7 @@ def ensure_voice(p: Project, sc: planner.Scene, log: Callable[[str], None]) -> L
         res = tts.synthesize(text, path, engine=engine, voice=voice_id, speed=s["voice_speed"],
                              pitch_hz=int(s["voice_pitch"]), emotion=sc.emotion, log=log,
                              language=s.get("language", "English"),
+                             allow_edge_draft=bool(s.get("localization_allow_edge_draft", False)),
                              voice_reference_path=Path(s["local_voice_reference_path"])
                              if s.get("local_voice_reference_path") else None,
                              voice_clone_consent=bool(s.get("local_voice_clone_consent", False)))
@@ -1908,6 +1923,21 @@ class JobManager:
     def start_task(self, p: Project, kind: str, fn: Callable[[Project, threading.Event], None]) -> bool:
         return self._submit(p, kind, fn)
 
+    def start_export_presets(self, p: Project, preset_ids: List[str], fit: str = "crop") -> bool:
+        selected = list(dict.fromkeys(str(item) for item in preset_ids))
+        p.data["export_queue"] = {"preset_ids": selected, "fit": fit}
+        p.save()
+
+        def job(project: Project, ev: threading.Event):
+            def progress(value: float, stage: str):
+                with project.lock:
+                    project.data["job"].update(progress=value, stage=stage)
+                project.save()
+
+            export_presets.export_selected(project, selected, fit, ev.is_set, progress)
+
+        return self._submit(p, "export", job)
+
 
 MANAGER = JobManager()
 
@@ -2144,10 +2174,16 @@ def _align_project_voice(p: Project) -> List[dict]:
         if not has_voice:
             return []
         source = track.write(p.dir / "work" / "alignment_voice.wav")
-    language = {"English": "en", "Hindi": "hi"}.get(p.settings.get("language", "English"))
+    language = {
+        "English": "en", "Hindi": "hi", "Spanish": "es", "French": "fr", "German": "de",
+        "Portuguese": "pt", "Italian": "it", "Japanese": "ja", "Korean": "ko", "Chinese": "zh",
+        "Arabic": "ar", "Russian": "ru", "Turkish": "tr", "Bengali": "bn", "Tamil": "ta",
+        "Indonesian": "id",
+    }.get(p.settings.get("language", "English"))
     words = alignment.align_project_audio(
         source, p.dir, language=language, log=p.log,
         model_size=str(p.settings.get("alignment_model", "tiny")),
+        local_only=bool(p.data.get("localization")),
     )
     p.data["alignment_word_count"] = len(words)
     if words and scene_runtime > 0:
@@ -2587,11 +2623,17 @@ def assemble_film(p: Project, ev: threading.Event) -> None:
                 )
     aligned_words = []
     if voice_wav:
-        language = {"English": "en", "Hindi": "hi"}.get(s.get("language", "English"))
+        language = {
+            "English": "en", "Hindi": "hi", "Spanish": "es", "French": "fr", "German": "de",
+            "Portuguese": "pt", "Italian": "it", "Japanese": "ja", "Korean": "ko", "Chinese": "zh",
+            "Arabic": "ar", "Russian": "ru", "Turkish": "tr", "Bengali": "bn", "Tamil": "ta",
+            "Indonesian": "id",
+        }.get(s.get("language", "English"))
         alignment_source = external_audio if external_audio else voice_wav
         aligned_words = alignment.align_project_audio(
             alignment_source, p.dir, language=language, log=p.log,
             model_size=str(s.get("alignment_model", "tiny")),
+            local_only=bool(p.data.get("localization")),
         )
         p.data["alignment_word_count"] = len(aligned_words)
         if aligned_words:
@@ -2796,6 +2838,10 @@ def assemble_film(p: Project, ev: threading.Event) -> None:
     chapters = _alignment_chapters(aligned_words, total) if aligned_words else []
     if len(chapters) < 3:
         chapters = _chapters(plan, starts, total)
+    source_subtitles = {
+        key: (p.data.get("outputs") or {}).get(key, "")
+        for key in ("source_srt", "source_vtt")
+    }
     credits = []
     stock_providers = set()
     for scene in scenes:
@@ -2820,9 +2866,6 @@ def assemble_film(p: Project, ev: threading.Event) -> None:
         "Resources mentioned: [add your affiliate or resource link here]"
     )
     meta = out_dir / "youtube_metadata.txt"
-    meta.write_text(f"TITLE: {plan.youtube_title or plan.title}\n\nDESCRIPTION:\n{desc}\n\n"
-                    f"TAGS: {', '.join(plan.tags)}\n\nPINNED COMMENT:\n{pinned_comment}\n",
-                    encoding="utf-8")
     otio_scenes = [{
         "id": scene.id,
         "title": scene.title,
@@ -2860,7 +2903,31 @@ def assemble_film(p: Project, ev: threading.Event) -> None:
                              "thumbnail": str(thumb), "metadata": str(meta),
                              "duration": total, "width": FW, "height": FH, "rendered": _now(),
                              "chapters": chapters, "description": desc, "pinned_comment": pinned_comment,
-                             "thumbnails": thumbs, "thumbnails_png": thumb_pngs, "short": short}
+                             "thumbnails": thumbs, "thumbnails_png": thumb_pngs, "short": short,
+                             **source_subtitles}
+        if p.data.get("localization"):
+            p.data["localization"]["stage"] = "rendered"
+            p.data["localization"]["rendered_video"] = str(final)
+            p.data["localization"]["srt"] = str(srt)
+            p.data["localization"]["vtt"] = str(vtt)
+        if not s.get("youtube_disclosure_user_set"):
+            generated_visuals = any(
+                scene.source in ("ai_image", "ai_video", "original_motion", "comfyui_local", "comfyui_remote")
+                for scene in scenes
+            )
+            generated_voice = not bool(s.get("external_voiceover_path")) and bool(s.get("voice_engine")) and bool(
+                p.plan and any(p.state(scene.id).get("voice_parts") for scene in scenes)
+            )
+            if generated_visuals or generated_voice:
+                s["youtube_contains_synthetic_media"] = True
+        meta.write_text(
+            f"TITLE: {plan.youtube_title or plan.title}\n\nDESCRIPTION:\n{desc}\n\n"
+            f"TAGS: {', '.join(plan.tags)}\n\nPINNED COMMENT:\n{pinned_comment}\n\n"
+            f"CONTAINS_REALISTIC_AI_OR_ALTERED_CONTENT: "
+            f"{bool(s.get('youtube_contains_synthetic_media', False))}\n"
+            "Disclosure note: review the applicable platform's disclosure controls; this is not a compliance determination.\n",
+            encoding="utf-8",
+        )
     if plan and s.get("channel_name"):
         append_series_history(str(s["channel_name"]), p.id, plan)
     for f in work.glob("*.f32"):
@@ -3056,7 +3123,7 @@ def package_zip(p: Project) -> Path:
         outs = p.data.get("outputs") or {}
         files = [outs.get(k) for k in ("video", "short", "srt", "vtt", "ass", "alignment",
                                        "thumbnail", "metadata", "otio", "narration_stem",
-                                       "music_sfx_stem", "master_mix")]
+                                       "music_sfx_stem", "master_mix", "source_srt", "source_vtt")]
         files += list(outs.get("thumbnails") or [])
         files += list(outs.get("thumbnails_png") or [])
         files += list(outs.get("thumbnail_lab") or [])
@@ -3075,6 +3142,8 @@ def package_zip(p: Project) -> Path:
                 if path and Path(path).is_file():
                     z.write(path, f"final/dubs/{Path(path).name}")
         z.writestr("plan.json", json.dumps(p.data.get("plan"), indent=2))
+        if p.data.get("localization"):
+            z.writestr("localization.json", json.dumps(p.data["localization"], ensure_ascii=False, indent=2))
         bible = ensure_visual_bible(p)
         z.writestr("visualBible.json", json.dumps(bible, indent=2))
         refs = [bible.get("masterReferencePath", "")]
@@ -3112,6 +3181,15 @@ def package_zip(p: Project) -> Path:
         for short_path in outs.get("autoclips") or []:
             if Path(short_path).is_file():
                 z.write(short_path, f"shorts/{Path(short_path).name}")
+        export_root = p.dir / "exports"
+        for preset_id, entry in (p.data.get("exports") or {}).items():
+            if not isinstance(entry, dict) or entry.get("status") != "done":
+                continue
+            preset_dir = export_root / preset_id
+            if preset_dir.is_dir():
+                for export_file in preset_dir.iterdir():
+                    if export_file.is_file() and export_file.suffix.lower() in (".mp4", ".json"):
+                        z.write(export_file, f"exports/{preset_dir.name}/{export_file.name}")
         z.writestr("licenses.json", json.dumps({
             "assets": p.settings.get("licenses", []),
             "acknowledged": bool(p.settings.get("license_unknown_acknowledged", False)),

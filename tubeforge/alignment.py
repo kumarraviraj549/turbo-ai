@@ -276,11 +276,13 @@ def transcribe(path: Path, language: Optional[str] = None,
 
 def align_project_audio(path: Path, project_dir: Path, language: Optional[str] = None,
                         log: Optional[Callable[[str], None]] = None, force: bool = False,
-                        model_size: str = "tiny") -> List[dict]:
+                        model_size: str = "tiny", local_only: bool = False) -> List[dict]:
     """Writes alignment.json as [{word,start,end}], reused only when the audio SHA-256 matches."""
     path, project_dir = Path(path), Path(project_dir)
     project_dir.mkdir(parents=True, exist_ok=True)
-    digest = audio_sha256(path)
+    source_digest = audio_sha256(path)
+    digest = hashlib.sha256(f"local-whisper-v1:{source_digest}".encode("ascii")).hexdigest() \
+        if local_only else source_digest
     output = project_dir / "alignment.json"
     hash_file = project_dir / "alignment.sha256"
     with _ALIGN_LOCK:
@@ -292,7 +294,12 @@ def align_project_audio(path: Path, project_dir: Path, language: Optional[str] =
                         return _normalise_words(cached)
             except (OSError, ValueError):
                 pass
-        words = transcribe(path, language, log, model_size)
+        if local_only:
+            if log:
+                log("🗣️ Aligning localized narration with CPU faster-whisper only.")
+            words = _local_transcribe(path, model_size)
+        else:
+            words = transcribe(path, language, log, model_size)
         tmp = output.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(words, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(output)

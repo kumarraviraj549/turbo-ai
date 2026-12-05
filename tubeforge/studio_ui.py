@@ -17,7 +17,7 @@ import streamlit.components.v1 as components
 import base64
 import io
 import re
-from . import advanced_features, ai_music_director, alignment, audio, batch_queue, broll_vault, cache, cinema, comfyui_bridge, config, filmmaking, http, images, jobs, llm, mla_dubbing, planner, procedural, render, thumbnail_lab, timeline_qa, tts, video, video_generation
+from . import advanced_features, ai_music_director, alignment, audio, batch_queue, broll_vault, cache, cinema, comfyui_bridge, config, export_presets, filmmaking, http, images, jobs, llm, localization, mla_dubbing, planner, procedural, render, thumbnail_lab, timeline_qa, tts, video, video_generation
 from . import youtube_upload
 
 _timeline_scrubber = components.declare_component(
@@ -66,7 +66,7 @@ div[data-testid="stExpander"] { border-radius:14px; border:1px solid rgba(255,25
 """
 
 PAGES = ["🏠 Dashboard", "✨ Create", "📖 Story", "🎞️ Storyboard", "🎬 Timeline & Look", "🔊 Audio",
-         "🚀 Render & Export", "🔌 Providers"]
+         "🚀 Render & Export", "🌐 Localize project", "🔌 Providers"]
 STEPS = ["Idea", "Story", "Characters", "Scenes", "Visuals", "Voice", "Music", "Edit", "Render", "Export"]
 STATUS_ICON = {"pending": "⏳", "visual": "🖼️", "voice": "🎙️", "rendering": "🎬", "done": "✅", "error": "❌",
                "cancelled": "⏹️", "assets": "📦"}
@@ -227,6 +227,8 @@ def setting(p: jobs.Project, key: str, kind: str, label: str, **kw) -> Any:
     if val != p.settings.get(key):
         with p.lock:
             p.settings[key] = val
+            if key == "youtube_contains_synthetic_media":
+                p.settings["youtube_disclosure_user_set"] = True
         p.save()
     return val
 
@@ -385,14 +387,38 @@ def _live_panel(pid: str) -> None:
         with st.container(border=True):
             c1, c2 = st.columns([5, 1])
             kind = {"plan": "Story & plan", "render": "Film render", "full": "One-click film", "assets": "Assets",
-                    "scene": "Scene render", "image": "Images", "variations": "Variations",
-                    "character": "Character reference"}.get(job.get("kind"), "Job")
+                    "scene": "Scene render", "export": "Platform exports", "image": "Images", "variations": "Variations",
+                    "character": "Character reference", "localization_translation": "Translation draft",
+                    "localized_audio": "Localized speech and subtitles"}.get(job.get("kind"), "Job")
             icon = {"running": "⚙️", "done": "✅", "error": "❌", "cancelled": "⏹️", "interrupted": "⏸️"}.get(status, "•")
             c1.markdown(f"**{icon} {kind} · {status}** — {job.get('stage', '')}")
             if is_run:
                 if c2.button("⏹ Cancel", key=f"tf_cancel_{pid}", width="stretch"):
                     jobs.MANAGER.cancel(pid)
                     st.toast("Cancelling after the current step…")
+            elif status in ("interrupted", "cancelled", "error") and job.get("kind") == "export":
+                if c2.button("▶ Resume", key=f"tf_resume_{pid}", width="stretch", type="primary"):
+                    queue = p2.data.get("export_queue") or {}
+                    jobs.MANAGER.start_export_presets(
+                        p2, queue.get("preset_ids") or [], queue.get("fit") or "crop",
+                    )
+                    st.session_state[flag] = True
+                    st.rerun(scope="app")
+            elif status in ("interrupted", "cancelled", "error") and job.get("kind") == "localization_translation":
+                if c2.button("▶ Resume", key=f"tf_resume_{pid}", width="stretch", type="primary"):
+                    localization.start_translation_job(
+                        p2,
+                        (p2.data.get("localization") or {}).get("translation_request", {}).get("glossary") or [],
+                        (p2.data.get("localization") or {}).get("translation_request", {}).get("route") or "free",
+                        bool((p2.data.get("localization") or {}).get("translation_request", {}).get("paid_approved")),
+                    )
+                    st.session_state[flag] = True
+                    st.rerun(scope="app")
+            elif status in ("interrupted", "cancelled", "error") and job.get("kind") == "localized_audio":
+                if c2.button("▶ Resume", key=f"tf_resume_{pid}", width="stretch", type="primary"):
+                    jobs.MANAGER.start_task(p2, "localized_audio", localization.generate_localized_audio)
+                    st.session_state[flag] = True
+                    st.rerun(scope="app")
             elif status in ("interrupted", "cancelled", "error") and p2.plan:
                 if c2.button("▶ Resume", key=f"tf_resume_{pid}", width="stretch", type="primary"):
                     jobs.MANAGER.start_render(p2)
@@ -445,8 +471,16 @@ def page_dashboard() -> None:
         st.info("No projects yet. Go to **✨ Create**, describe your idea and let the AI direct your film.")
         return
     st.markdown("#### Your projects")
+    by_source = {}
+    source_projects = []
+    for item in projects:
+        parent_id = item.get("source_project_id")
+        if parent_id:
+            by_source.setdefault(parent_id, []).append(item)
+        else:
+            source_projects.append(item)
     cols = st.columns(3)
-    for i, pr in enumerate(projects[:30]):
+    for i, pr in enumerate(source_projects[:30]):
         with cols[i % 3]:
             with st.container(border=True):
                 if pr["thumb"] and Path(pr["thumb"]).exists():
@@ -478,6 +512,43 @@ def page_dashboard() -> None:
                     if n.button("Cancel", key=f"tf_deln_{pr['id']}"):
                         st.session_state.pop("tf_confirm_del", None)
                         st.rerun()
+                for child in sorted(by_source.get(pr["id"], []), key=lambda item: -item["updated"]):
+                    st.caption(f"Localized · {child.get('target_language') or 'Unknown language'} · {child['status']}")
+                    if st.button(
+                        f"Open {child.get('target_language') or 'localized'} variant",
+                        key=f"tf_open_localized_{child['id']}", width="stretch",
+                    ):
+                        st.session_state["tf_pid"] = child["id"]
+                        st.session_state["tf_nav_next"] = "🌐 Localize project"
+                        st.rerun()
+                with st.expander("🌐 Localize this finished project", expanded=False):
+                    target_language = st.selectbox(
+                        "Target language", [
+                            language for language in localization.LOCALIZATION_LANGUAGES
+                            if language != pr.get("source_language", "English")
+                        ],
+                        key=f"tf_localize_language_{pr['id']}",
+                        disabled=not pr.get("final") or jobs.MANAGER.is_running(pr["id"]),
+                    )
+                    include_source = st.checkbox(
+                        "Include source-language subtitles in the variant",
+                        key=f"tf_localize_source_subtitles_{pr['id']}",
+                        disabled=not pr.get("final"),
+                    )
+                    if st.button(
+                        "Create linked localization variant",
+                        key=f"tf_localize_create_{pr['id']}",
+                        disabled=not pr.get("final") or jobs.MANAGER.is_running(pr["id"]),
+                    ):
+                        try:
+                            child = localization.create_localized_project(
+                                pr["id"], target_language, include_source,
+                            )
+                            st.session_state["tf_pid"] = child.id
+                            st.session_state["tf_nav_next"] = "🌐 Localize project"
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(f"Could not create localized project: {exc}")
 
 
 def _batch_queue_panel(projects: List[dict]) -> None:
@@ -892,12 +963,11 @@ def page_create() -> None:
         cur_scenes_dur = sum(sc.duration for sc in p.plan.scenes)
         if abs(cur_scenes_dur - p.settings["target_duration"]) > 5.0:
             if st.button(f"🎯 Auto-Scale Existing {len(p.plan.scenes)} Scenes to Match Target Duration ({_fmt_time(p.settings['target_duration'])})", disabled=running):
-                scale = float(p.settings["target_duration"]) / max(1.0, cur_scenes_dur)
-                for sc in p.plan.scenes:
-                    sc.duration = round(max(2.0, min(30.0, sc.duration * scale)), 1)
-                p.set_plan(p.plan)
+                plan = p.plan
+                jobs.auto_scale_scene_durations(plan, float(p.settings["target_duration"]))
+                p.set_plan(plan)
                 p.save()
-                _flash(f"Rescaled {len(p.plan.scenes)} scenes to {_fmt_time(p.settings['target_duration'])}")
+                _flash(f"Rescaled {len(plan.scenes)} scenes to {_fmt_time(p.settings['target_duration'])}")
                 st.rerun()
 
     st.markdown("#### 3 · Channel Branding & Watermark")
@@ -2951,6 +3021,88 @@ def _autoclip_panel(p: jobs.Project, running: bool) -> None:
                                        mime="video/mp4", key=f"tf_{p.id}_autoclip_dl_{Path(path).name}")
 
 
+def _export_presets_panel(p: jobs.Project, running: bool) -> None:
+    st.fragment(_export_presets_panel_body, run_every=2.0 if running else None)(p, running)
+
+
+def _export_presets_panel_body(p: jobs.Project, running: bool) -> None:
+    presets = export_presets.load_presets()
+    outputs = p.data.get("outputs") or {}
+    source = Path(outputs.get("video") or "")
+    with st.expander("📦 Export Presets", expanded=False):
+        labels = {f"{preset.platform} · {preset.aspect_ratio} · {preset.width}×{preset.height}":
+                  preset_id for preset_id, preset in presets.items()}
+        selected_labels = st.multiselect(
+            "Prepare platform-ready files", list(labels),
+            key=f"tf_{p.id}_export_presets",
+        )
+        selected = [labels[label] for label in selected_labels]
+        fit_label = st.selectbox(
+            "16:9 to 9:16 framing", ["Center crop", "Blurred-background letterbox"],
+            key=f"tf_{p.id}_export_fit",
+        )
+        fit = "crop" if fit_label == "Center crop" else "blur"
+        st.caption("Local FFmpeg exports only; nothing is posted. Platform limits are advisory and were last reviewed "
+                   "on the date shown in each preset.")
+        if source.is_file() and selected:
+            for preset_id in selected:
+                preset = presets[preset_id]
+                try:
+                    alignment_path = Path(outputs.get("alignment") or "")
+                    caption_boxes = export_presets.caption_bounds(preset) if alignment_path.is_file() else []
+                    warnings = export_presets.validate_export(
+                        source, preset, caption_boxes, (preset.width, preset.height),
+                    )
+                    if warnings:
+                        st.warning(f"{preset.platform} pre-export: " + " ".join(warnings))
+                    else:
+                        st.success(f"{preset.platform} pre-export checks found no warnings.")
+                except (OSError, RuntimeError, ValueError) as exc:
+                    st.warning(f"{preset.platform} pre-export checks unavailable: {exc}")
+        elif not source.is_file():
+            st.info("Render the project video before preparing platform exports.")
+        queue = p.data.get("exports") or {}
+        visible_ids = list(dict.fromkeys(selected + [pid for pid, row in queue.items()
+                                                     if isinstance(row, dict) and row.get("status") in
+                                                     ("running", "done", "error", "cancelled")]))
+        for preset_id in visible_ids:
+            preset = presets.get(preset_id)
+            if not preset:
+                continue
+            row = queue.get(preset_id) or {}
+            status = row.get("status", "not exported")
+            st.markdown(f"**{preset.platform}** · {status} · limits reviewed {preset.last_reviewed.isoformat()}")
+            if row.get("status") == "running":
+                st.progress(float(row.get("progress") or 0.0), text=f"Exporting {preset.platform}")
+            if row.get("error"):
+                st.warning(row["error"])
+            for warning in row.get("warnings") or []:
+                st.warning(warning)
+            if row.get("video") and Path(row["video"]).is_file():
+                with open(row["video"], "rb") as export_file:
+                    st.download_button(
+                        f"Download {preset.platform} video", export_file,
+                        file_name=Path(row["video"]).name, mime="video/mp4",
+                        key=f"tf_{p.id}_export_video_{preset_id}",
+                    )
+                metadata_file = Path(row["video"]).parent / "metadata.json"
+                if metadata_file.is_file():
+                    with open(metadata_file, "rb") as export_metadata:
+                        st.download_button(
+                            f"Download {preset.platform} metadata", export_metadata,
+                            file_name=f"{preset_id}_metadata.json", mime="application/json",
+                            key=f"tf_{p.id}_export_metadata_{preset_id}",
+                        )
+                reminder = (row.get("metadata") or {}).get("manual_disclosure_reminder")
+                if reminder:
+                    st.info(reminder)
+        if st.button("Export selected presets", disabled=running or not selected or not source.is_file(),
+                     type="primary", key=f"tf_{p.id}_export_start"):
+            if jobs.MANAGER.start_export_presets(p, selected, fit):
+                st.session_state[f"tf_was_running_{p.id}"] = True
+                st.rerun()
+
+
 def _interactive_timeline(p: jobs.Project, plan: planner.CinematicPlan) -> None:
     scenes = plan.scenes
     component_key = f"tf_{p.id}_scrubber_{p.data.get('rev', 0)}"
@@ -3311,9 +3463,7 @@ def page_timeline() -> None:
     t_btn1, t_btn2 = st.columns([2, 1])
     if t_btn1.button(f"🎯 Auto-Scale All Scenes to Match Target Duration ({_fmt_time(tgt_total)})", disabled=running or not plan.scenes):
         if all_scenes_dur > 0:
-            scale = tgt_total / all_scenes_dur
-            for sc in plan.scenes:
-                sc.duration = round(max(2.0, min(30.0, sc.duration * scale)), 1)
+            jobs.auto_scale_scene_durations(plan, tgt_total)
             p.set_plan(plan)
             p.save()
             _flash(f"All {len(plan.scenes)} scenes scaled to match {_fmt_time(tgt_total)}")
@@ -4217,7 +4367,9 @@ def page_render() -> None:
                 setting(p, "youtube_default_language", "text", "Default language (ISO 639-1)",
                         placeholder="en")
                 setting(p, "youtube_contains_synthetic_media", "toggle",
-                        "Contains altered or synthetic media (YouTube disclosure)")
+                        "Contains realistic AI-generated or altered content (YouTube disclosure)")
+                st.caption("Default is enabled after generated AI visuals or voices are used. This is a disclosure "
+                           "setting, not a legal or policy-compliance determination.")
                 setting(p, "youtube_publish_at", "text",
                         "Optional schedule time (ISO 8601; private until then)", placeholder="2027-01-01T00:00:00Z")
                 setting(p, "youtube_disclosure_acknowledged", "toggle",
@@ -4259,6 +4411,7 @@ def page_render() -> None:
                     st.error(f"Private YouTube upload failed: {exc}")
         st.divider()
     _autoclip_panel(p, running)
+    _export_presets_panel(p, running)
     st.markdown("#### 📐 Export settings")
     c1, c2, c3 = st.columns(3)
     with c1:
@@ -4518,6 +4671,348 @@ def page_render() -> None:
                     unsafe_allow_html=True)
 
 
+def page_localize() -> None:
+    project = _project()
+    if not project or not project.data.get("localization"):
+        st.info("Choose a finished project on the Dashboard and create a linked localization variant.")
+        return
+    localization_data = project.data["localization"]
+    source_id = localization_data["source_project_id"]
+    target_language = localization_data["target_language"]
+    source = jobs.load_project(source_id)
+    st.markdown(f"### 🌐 Localize project · {target_language}")
+    st.caption(f"Linked child of `{source_id}`. Source visuals, clips, and music are reused; the source project is not edited.")
+    if source and source.plan:
+        st.caption(f"Source language: {localization_data.get('source_language', 'Unknown')} · "
+                   f"{len(source.plan.scenes)} scenes · Visuals and music remain shared.")
+    if project.settings.get("youtube_contains_synthetic_media"):
+        st.info("The altered/synthetic-content flag defaults ON for this AI-narrated variant. Review it in Render & Export; "
+                "this is a reminder, not a compliance determination.")
+    stage = localization_data.get("stage", "translation_pending")
+    st.markdown(f"**Current step:** {stage.replace('_', ' ').title()}")
+
+    estimate = localization.estimate_work(project)
+    with st.expander("1 · Translation and cost estimate", expanded=stage in ("translation_pending", "translation_review")):
+        st.caption(
+            f"{estimate['scene_translation_calls']} scene translation requests + "
+            f"{estimate['metadata_translation_calls']} metadata request · "
+            f"about {estimate['estimated_input_characters']:,} source characters."
+        )
+        route = st.radio(
+            "Translation route",
+            ["free", "automatic"],
+            format_func=lambda value: (
+                "Free-only OpenRouter models (network required; no paid fallback)"
+                if value == "free" else "Configured automatic provider routing (may be metered)"
+            ),
+            horizontal=False,
+            key=f"tf_{project.id}_localize_route",
+            disabled=_running(project),
+        )
+        translation_paid_ok = False
+        if route == "automatic":
+            st.warning("Automatic provider routing may use a metered provider.")
+            translation_paid_ok = st.checkbox(
+                "I explicitly approve using configured providers that may be metered for this translation",
+                key=f"tf_{project.id}_localize_translation_paid",
+                disabled=_running(project),
+            )
+        glossary = st.text_area(
+            "Do not translate (one brand or character name per line)",
+            value="\n".join(localization_data.get("glossary") or []),
+            key=f"tf_{project.id}_localize_glossary",
+            disabled=_running(project),
+            help="Names are also preserved as character and dialogue speaker identifiers.",
+        )
+        if route == "free":
+            st.caption("Estimated provider charge: $0. This route can fail if no free model or provider access is available.")
+        else:
+            st.caption("No provider price estimate is available; requests will use the configured automatic routing.")
+        if stage == "translation_pending" or stage in ("translation_error", "translation_cancelled"):
+            if st.button(
+                "Create machine-translation draft",
+                key=f"tf_{project.id}_localize_translate",
+                type="primary",
+                disabled=_running(project) or (route == "automatic" and not translation_paid_ok),
+            ):
+                localization_data["glossary"] = [line.strip() for line in glossary.splitlines() if line.strip()]
+                project.save()
+                try:
+                    started = localization.start_translation_job(
+                        project, localization_data["glossary"], route, translation_paid_ok,
+                    )
+                    if started:
+                        st.rerun()
+                    st.info("A project job is already running.")
+                except Exception as exc:
+                    st.error(f"Could not start translation: {exc}")
+
+    draft = localization_data.get("translation_draft")
+    if draft and stage in ("translation_review", "translation_approved", "audio_ready", "rendered"):
+        st.markdown("#### 2 · Review translation")
+        st.warning("Machine-translation draft: review and edit every scene before approving. No speech is generated before approval.")
+        if stage == "translation_review":
+            edited = json.loads(json.dumps(draft))
+            plan = source.plan if source else None
+            source_scenes = {scene.id: scene for scene in plan.scenes} if plan else {}
+            for scene_id, row in draft.get("scenes", {}).items():
+                original = source_scenes.get(scene_id)
+                with st.expander(f"Scene {scene_id} · {original.title if original else ''}", expanded=False):
+                    left, right = st.columns(2)
+                    for field, label in (
+                        ("title", "Scene title"), ("chapter", "Chapter"), ("narration", "Narration"),
+                        ("overlay_text", "Overlay text"),
+                    ):
+                        left.text_area(
+                            f"Source {label}",
+                            value=getattr(original, field, "") if original else "",
+                            key=f"tf_{project.id}_source_{scene_id}_{field}",
+                            disabled=True,
+                            height=90 if field == "narration" else 60,
+                        )
+                        widget_key = f"tf_{project.id}_draft_{scene_id}_{field}"
+                        current_value = st.session_state.get(widget_key, row.get(field, ""))
+                        edited["scenes"][scene_id][field] = right.text_area(
+                            f"Draft {label}", value=current_value, key=widget_key,
+                            height=90 if field == "narration" else 60,
+                        )
+                    source_dialogue = original.dialogue if original else []
+                    for index, translated_line in enumerate(row.get("dialogue") or []):
+                        source_line = source_dialogue[index].line if index < len(source_dialogue) else ""
+                        speaker = translated_line.get("speaker", "")
+                        left.text_area(
+                            f"Source dialogue · {speaker}",
+                            value=source_line, key=f"tf_{project.id}_source_{scene_id}_dialogue_{index}",
+                            disabled=True, height=60,
+                        )
+                        widget_key = f"tf_{project.id}_draft_{scene_id}_dialogue_{index}"
+                        current_value = st.session_state.get(widget_key, translated_line.get("line", ""))
+                        edited["scenes"][scene_id]["dialogue"][index]["line"] = right.text_area(
+                            f"Draft dialogue · {speaker}", value=current_value, key=widget_key, height=60,
+                        )
+            st.markdown("##### YouTube metadata")
+            source_meta = {
+                "title": source.plan.title if source and source.plan else "",
+                "youtube_title": source.plan.youtube_title if source and source.plan else "",
+                "youtube_description": source.plan.youtube_description if source and source.plan else "",
+            }
+            metadata_col1, metadata_col2 = st.columns(2)
+            for field, label in (
+                ("title", "Project title"), ("youtube_title", "YouTube title"),
+                ("youtube_description", "YouTube description"),
+            ):
+                metadata_col1.text_area(
+                    f"Source {label}", value=source_meta[field],
+                    key=f"tf_{project.id}_source_metadata_{field}", disabled=True,
+                    height=100 if field == "youtube_description" else 60,
+                )
+                widget_key = f"tf_{project.id}_draft_metadata_{field}"
+                current_value = st.session_state.get(widget_key, draft["metadata"].get(field, ""))
+                edited["metadata"][field] = metadata_col2.text_area(
+                    f"Draft {label}", value=current_value, key=widget_key,
+                    height=100 if field == "youtube_description" else 60,
+                )
+            metadata_col1.text_area(
+                "Source tags", value=", ".join(source.plan.tags) if source and source.plan else "",
+                key=f"tf_{project.id}_source_metadata_tags", disabled=True,
+            )
+            tags_key = f"tf_{project.id}_draft_metadata_tags"
+            tags_value = st.session_state.get(tags_key, ", ".join(draft["metadata"].get("tags") or []))
+            edited["metadata"]["tags"] = [tag.strip() for tag in st.text_area(
+                "Draft tags (comma separated)", value=tags_value, key=tags_key,
+            ).split(",") if tag.strip()]
+            edit_col1, edit_col2 = st.columns(2)
+            if edit_col1.button("Save translation edits", key=f"tf_{project.id}_localize_save_draft"):
+                localization_data["translation_draft"] = edited
+                localization_data["glossary"] = draft.get("glossary", [])
+                project.save()
+                st.success("Translation edits saved. Synthesis remains locked until approval.")
+                st.rerun()
+            if edit_col2.button(
+                "Approve translation and unlock speech",
+                key=f"tf_{project.id}_localize_approve",
+                type="primary",
+                disabled=_running(project),
+            ):
+                try:
+                    localization.approve_translation(project, edited)
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Could not approve translation: {exc}")
+        else:
+            st.success("Translation approved. Review the localized plan in Storyboard if you want to make further edits.")
+
+    localization_data = project.data.get("localization") or {}
+    if localization_data.get("stage") in ("translation_approved", "audio_ready", "rendered"):
+        st.markdown("#### 3 · Choose target-language voices")
+        language = str(localization_data["target_language"])
+        settings_before = json.dumps(project.settings, sort_keys=True, default=str)
+        engine_options = ["edge"]
+        if language == "English":
+            engine_options.extend(["kokoro", "groq_orpheus"])
+        if language in tts.SARVAM_VOICES:
+            engine_options.append("sarvam")
+        if config.secret("QWEN3_TTS_URL"):
+            engine_options.append("qwen3_tts")
+        if config.secret("DIA_TTS_URL"):
+            engine_options.append("dia")
+        engine_options = list(dict.fromkeys(engine_options))
+        current_engine = project.settings.get("voice_engine", "edge")
+        if current_engine not in engine_options:
+            current_engine = "edge"
+            project.settings["voice_engine"] = current_engine
+        engine = st.selectbox(
+            "Narration and dialogue engine", engine_options,
+            index=engine_options.index(current_engine),
+            format_func=lambda value: tts.TTS_ENGINES[value],
+            key=f"tf_{project.id}_localize_engine",
+            disabled=_running(project) or localization_data.get("stage") != "translation_approved",
+        )
+        if engine != project.settings.get("voice_engine"):
+            project.settings["voice_engine"] = engine
+        voice_choices = tts.voice_options(language, engine)
+        if not voice_choices:
+            st.error(f"{engine} has no configured voices for {language}. Choose a supported engine.")
+        elif engine == "edge":
+            st.warning("Edge TTS is online and draft-only. Review voice output before using it.")
+        elif engine == "kokoro":
+            st.caption("Kokoro synthesis runs locally for English.")
+        elif engine in ("qwen3_tts", "dia"):
+            st.caption("This configured local bridge is used; no hosted endpoint or voice cloning is used.")
+        elif engine in ("sarvam", "groq_orpheus"):
+            st.warning("This hosted voice provider may be metered or quota-limited.")
+        provider_configured = True
+        if engine == "sarvam" and not config.sarvam_key():
+            st.warning("SARVAM_API_KEY is not configured for this project.")
+            provider_configured = False
+        if engine == "groq_orpheus" and not config.groq_key():
+            st.warning("GROQ_API_KEY is not configured for this project.")
+            provider_configured = False
+
+        voice_ids = [voice_id for voice_id, _ in voice_choices]
+        labels = dict(voice_choices)
+        current_voice = project.settings.get("voice", "")
+        if voice_ids:
+            if current_voice not in voice_ids:
+                current_voice = voice_ids[0]
+            project.settings["voice"] = st.selectbox(
+                "Narrator voice", voice_ids, index=voice_ids.index(current_voice),
+                format_func=lambda voice_id: labels.get(voice_id, voice_id),
+                key=f"tf_{project.id}_localize_narrator_voice",
+                disabled=_running(project) or localization_data.get("stage") != "translation_approved",
+            )
+            project.settings["dialogue_voices"] = True
+            if project.plan and project.plan.characters:
+                st.caption("Character voices are mapped to voices available in the selected target language.")
+                character_voices = project.settings.setdefault("character_voices", {})
+                for character in project.plan.characters:
+                    existing = character_voices.get(character.name, current_voice)
+                    if existing not in voice_ids:
+                        existing = current_voice
+                    character_voices[character.name] = st.selectbox(
+                        f"{character.name} · dialogue voice", voice_ids,
+                        index=voice_ids.index(existing),
+                        format_func=lambda voice_id: labels.get(voice_id, voice_id),
+                        key=f"tf_{project.id}_localize_character_{character.name}",
+                        disabled=_running(project) or localization_data.get("stage") != "translation_approved",
+                    )
+        paid_voice_ok = False
+        edge_draft_ok = False
+        if engine in ("sarvam", "groq_orpheus"):
+            paid_voice_ok = st.checkbox(
+                "I explicitly approve hosted speech synthesis, which may be metered",
+                key=f"tf_{project.id}_localize_voice_paid",
+                disabled=_running(project),
+            )
+        if engine == "edge":
+            edge_draft_ok = st.checkbox(
+                "I approve online Edge TTS draft synthesis",
+                key=f"tf_{project.id}_localize_edge_approval",
+                disabled=_running(project),
+            )
+        plan = project.plan
+        speech_text = [
+            text for scene in (plan.scenes if plan else [])
+            for text in [scene.narration] + [line.line for line in scene.dialogue]
+        ]
+        speech_chars = sum(len(text) for text in speech_text)
+        voice_requests = sum(bool(text.strip()) for text in speech_text)
+        st.caption(f"Speech estimate: {voice_requests} scene/dialogue voice parts · {speech_chars:,} characters. "
+                   "Cached voice parts are reused; provider pricing and remaining quota vary.")
+        if project.settings.get("voice_engine") != engine:
+            project.settings["voice_engine"] = engine
+        if json.dumps(project.settings, sort_keys=True, default=str) != settings_before:
+            project.save()
+        can_generate = (
+            stage == "translation_approved" and bool(voice_ids) and provider_configured and not _running(project)
+            and (engine not in ("sarvam", "groq_orpheus") or paid_voice_ok)
+            and (engine != "edge" or edge_draft_ok)
+        )
+        if st.button(
+            "Generate localized speech, alignment, and subtitles",
+            key=f"tf_{project.id}_localize_audio",
+            type="primary",
+            disabled=not can_generate,
+        ):
+            localization_data["paid_generation_approved"] = paid_voice_ok
+            localization_data["edge_draft_approved"] = edge_draft_ok
+            project.settings["localization_allow_edge_draft"] = edge_draft_ok
+            project.data["localization"] = localization_data
+            project.save()
+            if jobs.MANAGER.start_task(project, "localized_audio", localization.generate_localized_audio):
+                st.rerun()
+            st.info("A project job is already running.")
+
+        if localization_data.get("stage") in ("audio_ready", "rendered"):
+            for warning in localization_data.get("qa_warnings") or []:
+                st.warning(warning)
+            srt_path = localization_data.get("srt")
+            vtt_path = localization_data.get("vtt")
+            download_cols = st.columns(2)
+            for col, label, path in (
+                (download_cols[0], "Download localized SRT", srt_path),
+                (download_cols[1], "Download localized VTT", vtt_path),
+            ):
+                if path and Path(path).is_file():
+                    col.download_button(
+                        label, Path(path).read_bytes(), file_name=Path(path).name,
+                        mime="text/plain", key=f"tf_{project.id}_{label.replace(' ', '_')}",
+                    )
+            for key, label in (("source_srt", "Source-language SRT"), ("source_vtt", "Source-language VTT")):
+                path = (project.data.get("outputs") or {}).get(key)
+                if path and Path(path).is_file():
+                    st.download_button(
+                        f"Download {label}", Path(path).read_bytes(), file_name=Path(path).name,
+                        mime="text/plain", key=f"tf_{project.id}_{key}",
+                    )
+            if localization_data.get("stage") == "audio_ready":
+                st.info("Audio and local word alignment are ready. The translation, voices, and new timing will be used for render.")
+                if st.button(
+                    "Render localized project", key=f"tf_{project.id}_localize_render",
+                    type="primary", disabled=_running(project),
+                ):
+                    if jobs.MANAGER.start_render(project):
+                        st.rerun()
+                    st.info("A project job is already running.")
+            if localization_data.get("stage") == "rendered":
+                video_path = localization_data.get("rendered_video")
+                if video_path and Path(video_path).is_file():
+                    st.video(video_path)
+                if st.button("Build project ZIP", key=f"tf_{project.id}_localize_zip"):
+                    try:
+                        package = jobs.package_zip(project)
+                        st.session_state[f"tf_{project.id}_localize_package"] = str(package)
+                    except Exception as exc:
+                        st.error(f"Could not build project ZIP: {exc}")
+                package_path = st.session_state.get(f"tf_{project.id}_localize_package")
+                if package_path and Path(package_path).is_file():
+                    st.download_button(
+                        "Download localized project ZIP", Path(package_path).read_bytes(),
+                        file_name=Path(package_path).name, mime="application/zip",
+                        key=f"tf_{project.id}_localize_zip_download",
+                    )
+
+
 def page_providers() -> None:
     conf = config.configured_providers()
     breakers = http.breaker_status()
@@ -4739,5 +5234,6 @@ def render_studio(public_mode: bool = False) -> None:
     nav = nav or (PAGES[1] if not p else PAGES[3])
     {
         PAGES[0]: page_dashboard, PAGES[1]: page_create, PAGES[2]: page_story, PAGES[3]: page_storyboard,
-        PAGES[4]: page_timeline, PAGES[5]: page_audio, PAGES[6]: page_render, PAGES[7]: page_providers,
+        PAGES[4]: page_timeline, PAGES[5]: page_audio, PAGES[6]: page_render,
+        PAGES[7]: page_localize, PAGES[8]: page_providers,
     }[nav]()

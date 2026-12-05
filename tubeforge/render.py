@@ -2022,7 +2022,8 @@ def write_vtt(chunks: List[CaptionChunk], path: Path) -> Path:
 
 
 def write_kinetic_ass(words: Sequence[dict], path: Path, width: int, height: int,
-                      accent: str = "#22D3EE", preset: str = "Hormozi Bounce") -> Path:
+                      accent: str = "#22D3EE", preset: str = "Hormozi Bounce",
+                      safe_zone: Optional[dict] = None) -> Path:
     """Writes one event per active word with a 2–4 word context line and a safe-zone bottom margin."""
     preset_settings = {
         "Hormozi Bounce": {"size": 1.12, "upper": True, "outline": 2.8, "shadow": 1.8, "chunk": 3},
@@ -2058,7 +2059,12 @@ def write_kinetic_ass(words: Sequence[dict], path: Path, width: int, height: int
     if has_devanagari:
         _devanagari_font_path()
     font_size = max(26, int(min(width, height) * (0.055 if height > width else 0.045) * style["size"]))
-    margin_v = int(height * (0.17 if height > width else 0.12))
+    if safe_zone is None:
+        margin_v = int(height * (0.17 if height > width else 0.12))
+        margin_h = 80
+    else:
+        margin_v = int(height * float(safe_zone["bottom"]) + font_size * 1.5)
+        margin_h = int(width * float(safe_zone["side"]))
     lines = [
         "[Script Info]",
         "ScriptType: v4.00+",
@@ -2072,7 +2078,7 @@ def write_kinetic_ass(words: Sequence[dict], path: Path, width: int, height: int
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding",
         f"Style: Kinetic,{font_name},{font_size},&H00FFFFFF,&H00FFFFFF,&HCC000000,&H88000000,"
-        f"-1,0,0,0,100,100,0,0,1,2.2,1.5,2,80,80,{margin_v},1",
+        f"-1,0,0,0,100,100,0,0,1,2.2,1.5,2,{margin_h},{margin_h},{margin_v},1",
         "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
