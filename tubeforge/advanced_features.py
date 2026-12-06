@@ -10,6 +10,7 @@ import uuid
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence
 
+from PIL import Image, ImageDraw
 
 MOTION_PATH_PRESETS = {
     "straight": {"kind": "linear", "speed": "constant", "camera": False},
@@ -27,6 +28,29 @@ OUTPAINT_TARGETS = {
     "1:1 to 9:16": (9, 16),
     "16:9 to 21:9": (21, 9),
 }
+
+
+def create_binary_region_mask(width: int, height: int, left_percent: float, top_percent: float,
+                              width_percent: float, height_percent: float, output: Path) -> Path:
+    """Write a black/white PNG mask for the selected rectangular keyframe edit region."""
+    width, height = int(width), int(height)
+    values = (left_percent, top_percent, width_percent, height_percent)
+    if width <= 0 or height <= 0 or any(not 0 <= float(value) <= 100 for value in values):
+        raise ValueError("Mask dimensions and region percentages are out of range.")
+    if float(width_percent) <= 0 or float(height_percent) <= 0:
+        raise ValueError("Mask region width and height must be greater than zero.")
+    x0 = min(width - 1, int(width * float(left_percent) / 100))
+    y0 = min(height - 1, int(height * float(top_percent) / 100))
+    x1 = min(width - 1, x0 + max(1, int(width * float(width_percent) / 100)))
+    y1 = min(height - 1, y0 + max(1, int(height * float(height_percent) / 100)))
+    image = Image.new("L", (width, height), 0)
+    ImageDraw.Draw(image).rectangle((x0, y0, x1, y1), fill=255)
+    output = Path(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output.with_name(output.stem + ".part.png")
+    image.save(temporary, format="PNG")
+    temporary.replace(output)
+    return output
 
 
 def calculate_outpaint_canvas(width: int, height: int, target_ratio: str,
@@ -200,11 +224,14 @@ def outpaint_fallback(
 
 
 def create_edit_version(project, scene_id: str, source: Path, operation: str,
-                        prompt: str = "", output: Optional[Path] = None) -> Dict:
+                        prompt: str = "", output: Optional[Path] = None,
+                        mask_path: Optional[Path] = None) -> Dict:
     """Create a reviewable edit record while retaining the source clip unchanged."""
     source = Path(source)
     if not source.is_file():
         raise FileNotFoundError("Object-edit source video is missing.")
+    if mask_path is not None and not Path(mask_path).is_file():
+        raise FileNotFoundError("Keyframe region mask is missing.")
     scene_dir = project.dir / "advanced_edits" / scene_id
     scene_dir.mkdir(parents=True, exist_ok=True)
     if output is None:
@@ -215,6 +242,7 @@ def create_edit_version(project, scene_id: str, source: Path, operation: str,
         "operation": operation,
         "prompt": prompt,
         "source": str(source),
+        "mask_path": str(Path(mask_path)) if mask_path else "",
         "path": str(output),
         "status": "planned",
         "approved": False,

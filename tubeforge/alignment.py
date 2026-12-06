@@ -20,6 +20,66 @@ CHUNK_OVERLAP_SECONDS = 1.0
 _ALIGN_LOCK = threading.Lock()
 
 
+def create_face_detector(frame_size: tuple):
+    """Prefer locally available YuNet/MediaPipe face detection, then use Haar as a fallback."""
+    try:
+        import cv2
+    except ImportError:
+        return "none", lambda _frame: []
+
+    model = Path(__file__).resolve().parents[1] / "assets" / "face_detection_yunet_2023mar.onnx"
+    detector_factory = getattr(getattr(cv2, "FaceDetectorYN", None), "create", None)
+    if model.is_file() and detector_factory:
+        try:
+            detector = detector_factory(str(model), "", tuple(map(int, frame_size)), 0.6, 0.3, 5000)
+
+            def yunet(frame):
+                detector.setInputSize((int(frame.shape[1]), int(frame.shape[0])))
+                _status, faces = detector.detect(frame)
+                detected = faces if faces is not None else []
+                return [(int(face[0]), int(face[1]), int(face[2]), int(face[3])) for face in detected]
+
+            return "yunet", yunet
+        except (cv2.error, TypeError, AttributeError, OSError):
+            pass
+
+    try:
+        import mediapipe as mp
+        face_detection = mp.solutions.face_detection.FaceDetection(
+            model_selection=1, min_detection_confidence=0.5,
+        )
+
+        def mediapipe_detector(frame):
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            result = face_detection.process(rgb)
+            boxes = []
+            for detection in result.detections or []:
+                box = detection.location_data.relative_bounding_box
+                x, y = int(box.xmin * frame.shape[1]), int(box.ymin * frame.shape[0])
+                w, h = int(box.width * frame.shape[1]), int(box.height * frame.shape[0])
+                boxes.append((x, y, w, h))
+            return boxes
+
+        return "mediapipe", mediapipe_detector
+    except (ImportError, AttributeError, RuntimeError, OSError):
+        pass
+
+    cascade_root = getattr(getattr(cv2, "data", None), "haarcascades", None)
+    if cascade_root and hasattr(cv2, "CascadeClassifier"):
+        try:
+            cascade = cv2.CascadeClassifier(str(Path(cascade_root) / "haarcascade_frontalface_default.xml"))
+            if not cascade.empty():
+                return "haar", lambda frame: [
+                    tuple(map(int, face)) for face in cascade.detectMultiScale(
+                        cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), scaleFactor=1.15,
+                        minNeighbors=4, minSize=(40, 40),
+                    )
+                ]
+        except cv2.error:
+            pass
+    return "none", lambda _frame: []
+
+
 class AlignmentError(RuntimeError):
     pass
 

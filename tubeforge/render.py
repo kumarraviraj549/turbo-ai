@@ -8,6 +8,8 @@ import math
 import hashlib
 import functools
 import importlib.util
+import io
+import itertools
 import json
 import random
 import re
@@ -26,7 +28,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageFont, features
 
-from . import cinema
+from . import alignment, cinema
 from .config import CACHE_DIR
 
 LATIN_FONTS = [
@@ -76,6 +78,22 @@ class RenderError(RuntimeError):
 
 
 PIPELINE_VERSION = "lossless-assembly-v1"
+
+
+def probe_duration(path: Path) -> float:
+    """Read media duration locally for bounded optional-worker timeouts."""
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    try:
+        duration = float(result.stdout.strip())
+    except ValueError as exc:
+        raise RenderError(f"Could not read media duration: {result.stderr[-300:]}") from exc
+    if result.returncode or not math.isfinite(duration) or duration <= 0:
+        raise RenderError(f"Could not read a valid media duration: {result.stderr[-300:]}")
+    return duration
 
 
 def _smoke_encoder(codec: str) -> bool:
@@ -256,6 +274,97 @@ def vulkan_video_postprocess(video_in: Path, cache_dir: Path, fps: int, *,
             raise RenderError(f"Could not cache Vulkan post-process output: {_ffmpeg_reason(copy_result.stderr)}")
         temporary_output.replace(output)
     return output, {"applied": True, "cached": False, "warnings": []}
+
+
+def neural_finish_status() -> Dict[str, Any]:
+    """Report optional locally installed neural finish tools without downloading models."""
+    tools = detect_vulkan_tools()
+    codeformer_executable = os.environ.get("CODEFORMER_EXECUTABLE", "")
+    codeformer_weights = os.environ.get("CODEFORMER_WEIGHTS", "")
+    codeformer_ready = bool(
+        codeformer_executable and Path(codeformer_executable).expanduser().is_file()
+        and codeformer_weights and Path(codeformer_weights).expanduser().is_file()
+    )
+    return {
+        "worker": (Path(__file__).resolve().parents[1] / "workers" / "neural_finish_worker.py").is_file(),
+        "rife": {"available": bool(tools["rife"]), "path": tools["rife"]},
+        "realesrgan": {"available": bool(tools["realesrgan"]), "path": tools["realesrgan"]},
+        "codeformer": {"available": codeformer_ready,
+                       "detail": "Configured local executable and weights found." if codeformer_ready
+                       else "Not installed/configured; no weights are downloaded."},
+    }
+
+
+def neural_finish_video(video_in: Path, cache_dir: Path, fps: int, *,
+                        upscale: bool = False, interpolation: str = "none",
+                        motion_blur: bool = False, codeformer: bool = False,
+                        codeformer_fidelity: float = 0.65,
+                        should_cancel: Optional[Callable[[], bool]] = None) -> Tuple[Path, Dict[str, Any]]:
+    """Run optional neural finishing in an isolated worker with a transparent FFmpeg fallback."""
+    video_in, cache_dir = Path(video_in), Path(cache_dir)
+    if not video_in.is_file():
+        raise FileNotFoundError(f"Neural finishing input is missing: {video_in}")
+    if interpolation not in ("none", "rife-2x", "rife-4x"):
+        raise ValueError(f"Unsupported frame interpolation mode: {interpolation}")
+    if not any((upscale, interpolation != "none", motion_blur, codeformer)):
+        return video_in, {"applied": False, "cached": False, "warnings": []}
+    if should_cancel and should_cancel():
+        raise Cancelled("Neural finishing cancelled")
+    worker = Path(__file__).resolve().parents[1] / "workers" / "neural_finish_worker.py"
+    if not worker.is_file():
+        return video_in, {
+            "applied": False, "cached": False,
+            "warnings": ["Neural finishing worker is missing; using standard FFmpeg output."],
+        }
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    configuration = {
+        "input": str(video_in.resolve()), "cache_dir": str(cache_dir.resolve()), "fps": int(fps),
+        "upscale": bool(upscale), "interpolation": interpolation,
+        "motion_blur": bool(motion_blur), "codeformer": bool(codeformer),
+        "codeformer_fidelity": max(0.55, min(0.70, float(codeformer_fidelity))),
+    }
+    config_path = cache_dir / f"worker_{hashlib.sha256(json.dumps(configuration, sort_keys=True).encode()).hexdigest()[:20]}.json"
+    temporary_config = config_path.with_name(config_path.name + ".tmp")
+    temporary_config.write_text(json.dumps(configuration, sort_keys=True), encoding="utf-8")
+    temporary_config.replace(config_path)
+    try:
+        result = subprocess.run(
+            [sys.executable, str(worker), str(config_path)],
+            capture_output=True, text=True, timeout=max(1800, int(probe_duration(video_in) * 240)),
+            cwd=str(worker.parents[1]), check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return video_in, {
+            "applied": False, "cached": False,
+            "warnings": [f"Neural worker could not run ({exc}); using standard FFmpeg output."],
+        }
+    finally:
+        config_path.unlink(missing_ok=True)
+    if result.returncode:
+        detail = result.stderr[-350:] or result.stdout[-350:] or "worker returned a failure status"
+        return video_in, {
+            "applied": False, "cached": False,
+            "warnings": [f"Neural finishing failed ({detail}); using standard FFmpeg output."],
+        }
+    try:
+        report = json.loads(result.stdout.strip().splitlines()[-1])
+        output = Path(report["output"])
+    except (IndexError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+        return video_in, {
+            "applied": False, "cached": False,
+            "warnings": ["Neural worker returned an invalid result; using standard FFmpeg output."],
+        }
+    if not output.is_file() or not video_is_decodable(output, should_cancel):
+        return video_in, {
+            "applied": False, "cached": False,
+            "warnings": ["Neural worker output could not be decoded; using standard FFmpeg output."],
+        }
+    if should_cancel and should_cancel():
+        raise Cancelled("Neural finishing cancelled")
+    return output, {
+        "applied": bool(report.get("applied")), "cached": bool(report.get("cached")),
+        "warnings": list(report.get("warnings") or []),
+    }
 
 
 def pro_master_filter(master: str) -> str:
@@ -1129,6 +1238,9 @@ class SceneRenderSpec:
     scene_index: int = 1
     procedural_props: Dict[str, Any] = field(default_factory=dict)
     halation: float = 0.0
+    color_reference_path: Optional[Path] = None
+    color_match_strength: float = 0.45
+    film_emulation: bool = True
     gate_weave: bool = False
     overlay_png: Optional[Path] = None  # full-frame RGBA overlay (end card text), fades in
     caption_chunks: List[CaptionChunk] = field(default_factory=list)
@@ -1148,6 +1260,108 @@ class SceneRenderSpec:
     work_dir: Optional[Path] = None
     public_dir: Optional[Path] = None
     encoder: str = "libx264"
+
+
+def _rgb_to_lab(rgb: np.ndarray) -> np.ndarray:
+    srgb = np.asarray(rgb, dtype=np.float32) / 255.0
+    linear = np.where(srgb <= 0.04045, srgb / 12.92, ((srgb + 0.055) / 1.055) ** 2.4)
+    xyz = linear @ np.array(
+        [[0.4124564, 0.2126729, 0.0193339],
+         [0.3575761, 0.7151522, 0.1191920],
+         [0.1804375, 0.0721750, 0.9503041]], dtype=np.float32,
+    ).T
+    xyz /= np.array([0.95047, 1.0, 1.08883], dtype=np.float32)
+    delta = 6.0 / 29.0
+    transformed = np.where(xyz > delta ** 3, np.cbrt(xyz), xyz / (3.0 * delta ** 2) + 4.0 / 29.0)
+    lightness = 116.0 * transformed[..., 1] - 16.0
+    return np.stack((lightness, 500.0 * (transformed[..., 0] - transformed[..., 1]),
+                     200.0 * (transformed[..., 1] - transformed[..., 2])), axis=-1)
+
+
+def _lab_to_rgb(lab: np.ndarray) -> np.ndarray:
+    lab = np.asarray(lab, dtype=np.float32)
+    fy = (lab[..., 0] + 16.0) / 116.0
+    fx = fy + lab[..., 1] / 500.0
+    fz = fy - lab[..., 2] / 200.0
+    f = np.stack((fx, fy, fz), axis=-1)
+    delta = 6.0 / 29.0
+    xyz = np.where(f > delta, f ** 3, 3.0 * delta ** 2 * (f - 4.0 / 29.0))
+    xyz *= np.array([0.95047, 1.0, 1.08883], dtype=np.float32)
+    linear = xyz @ np.array(
+        [[3.2404542, -1.5371385, -0.4985314],
+         [-0.9692660, 1.8760108, 0.0415560],
+         [0.0556434, -0.2040259, 1.0572252]], dtype=np.float32,
+    ).T
+    srgb = np.where(linear <= 0.0031308, linear * 12.92,
+                    1.055 * np.maximum(linear, 0.0) ** (1.0 / 2.4) - 0.055)
+    return np.clip(srgb * 255.0, 0.0, 255.0)
+
+
+def match_lab_colors(source_rgb: np.ndarray, reference_rgb: np.ndarray, strength: float = 0.45) -> np.ndarray:
+    """Reinhard CIE Lab transfer from a source frame toward the reference frame."""
+    source = np.asarray(source_rgb)
+    reference = np.asarray(reference_rgb)
+    if source.ndim != 3 or source.shape[-1] < 3 or reference.ndim != 3 or reference.shape[-1] < 3:
+        raise ValueError("Color matching expects RGB images")
+    amount = float(np.clip(strength, 0.0, 1.0))
+    if amount == 0.0:
+        return source[..., :3].astype(np.uint8, copy=True)
+    source_lab = _rgb_to_lab(source[..., :3])
+    target_lab = _rgb_to_lab(reference[..., :3])
+    source_mean = source_lab.reshape(-1, 3).mean(axis=0)
+    source_std = np.maximum(source_lab.reshape(-1, 3).std(axis=0), 1e-4)
+    target_mean = target_lab.reshape(-1, 3).mean(axis=0)
+    target_std = target_lab.reshape(-1, 3).std(axis=0)
+    transferred = (source_lab - source_mean) * (target_std / source_std) + target_mean
+    matched = source_lab + amount * (transferred - source_lab)
+    return _lab_to_rgb(matched).astype(np.uint8)
+
+
+def _lab_match_stats(reference_rgb: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    lab = _rgb_to_lab(reference_rgb[..., :3])
+    flat = lab.reshape(-1, 3)
+    return flat.mean(axis=0), flat.std(axis=0)
+
+
+def _match_lab_source_stats(source_rgb: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    lab = _rgb_to_lab(source_rgb[..., :3])
+    flat = lab.reshape(-1, 3)
+    return flat.mean(axis=0), np.maximum(flat.std(axis=0), 1e-4)
+
+
+def _read_reference_rgb(path: Path) -> np.ndarray:
+    try:
+        with Image.open(path) as image:
+            return np.asarray(image.convert("RGB"))
+    except (OSError, ValueError):
+        result = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", str(path), "-frames:v", "1",
+             "-f", "image2pipe", "-vcodec", "png", "-"],
+            capture_output=True, check=False,
+        )
+        if result.returncode or not result.stdout:
+            raise RenderError(f"Could not read the Visual Bible color reference {path}: {result.stderr[-300:]}")
+        try:
+            with Image.open(io.BytesIO(result.stdout)) as image:
+                return np.asarray(image.convert("RGB"))
+        except (OSError, ValueError) as exc:
+            raise RenderError(f"Could not decode the Visual Bible color reference {path}: {exc}") from exc
+
+
+def _match_lab_stats(source_rgb: np.ndarray, target_mean: np.ndarray, target_std: np.ndarray,
+                     strength: float, source_stats: Optional[Tuple[np.ndarray, np.ndarray]] = None) -> np.ndarray:
+    source = np.asarray(source_rgb, dtype=np.uint8)[..., :3]
+    amount = float(np.clip(strength, 0.0, 1.0))
+    if amount == 0.0:
+        return source.copy()
+    lab = _rgb_to_lab(source)
+    if source_stats is None:
+        flat = lab.reshape(-1, 3)
+        source_mean, source_std = flat.mean(axis=0), np.maximum(flat.std(axis=0), 1e-4)
+    else:
+        source_mean, source_std = source_stats
+    transferred = (lab - source_mean) * (target_std / source_std) + target_mean
+    return _lab_to_rgb(lab + amount * (transferred - lab)).astype(np.uint8)
 
 
 def _video_frames(path: Path, W: int, H: int, fps: int, duration: float, slowmo: bool):
@@ -1223,11 +1437,12 @@ def _look_filters(spec: SceneRenderSpec, mask_idx: Optional[int]) -> List[str]:
                     f"curves=all='0/0 0.6/0.05 1/1',gblur=sigma={4 + 6 * spec.bloom:.1f},scale={W}:{H}[bb];"
                     f"[b1][bb]blend=all_mode=screen:all_opacity={min(0.6, 0.45 * spec.bloom + 0.1):.2f}[g1]")
         cur = "[g1]"
-    if spec.halation > 0.01:  # film halation: warm red glow bleeding around bright highlights
+    if spec.film_emulation and spec.halation > 0.01:
+        # Red-orange light blooms from the thresholded highlight channel.
         hk = min(1.0, spec.halation)
         segs.append(f"{cur}split[h1][h2];[h2]scale={max(2, W // 4)}:{max(2, H // 4)},curves=all='0/0 0.72/0 1/1',"
-                    f"gblur=sigma={3 + 5 * hk:.1f},colorchannelmixer=rr=0.7:rg=0.25:rb=0.05:gr=0.16:gg=0.08:gb=0.02:"
-                    f"br=0.03:bg=0.01:bb=0.01,scale={W}:{H}[hh];[h1][hh]blend=all_mode=screen:"
+                    f"gblur=sigma={3 + 5 * hk:.1f},colorchannelmixer=rr=0.82:rg=0.22:rb=0.02:gr=0.20:gg=0.07:gb=0.01:"
+                    f"br=0.03:bg=0.01:bb=0.00,scale={W}:{H}[hh];[h1][hh]blend=all_mode=screen:"
                     f"all_opacity={0.35 + 0.5 * hk:.2f}[gh]")
         cur = "[gh]"
     if spec.dof > 0.01 and mask_idx is not None:
@@ -1242,8 +1457,14 @@ def _look_filters(spec: SceneRenderSpec, mask_idx: Optional[int]) -> List[str]:
         post.append(f"unsharp=5:5:{0.3 + 0.7 * spec.sharpen:.2f}")
     if spec.vignette > 0.01:
         post.append(f"vignette=angle={0.25 + 0.5 * spec.vignette:.3f}")
-    if spec.grain > 0.01:
-        post.append(f"noise=alls={int(4 + 16 * spec.grain)}:allf=t")
+    if spec.film_emulation and spec.grain > 0.01:
+        amount = min(0.35, 0.10 + 0.2 * float(spec.grain))
+        segs.append(
+            f"{cur}split[grainbase][graininput];[graininput]noise=alls={int(4 + 16 * spec.grain)}:allf=t+u[grainnoise];"
+            f"[grainbase][grainnoise]blend=all_expr='A*(1-{amount:.4f}*clip((220-A)/180,0,1))"
+            f"+B*({amount:.4f}*clip((220-A)/180,0,1))'[grainlook]"
+        )
+        cur = "[grainlook]"
     if spec.letterbox and W > H:
         bar = max(0, int((H - W / 2.39) / 2))
         if bar > 2:
@@ -1521,6 +1742,24 @@ def _render_scene_base(spec: SceneRenderSpec, progress: Optional[Callable[[float
         if still.width > src.width * 1.15:
             still = still.filter(ImageFilter.UnsharpMask(radius=2, percent=60, threshold=2))
         frames = None
+    color_stats = None
+    color_source_stats = None
+    reference = Path(spec.color_reference_path) if spec.color_reference_path else None
+    if reference and reference.is_file() and spec.color_match_strength > 0.0:
+        try:
+            color_stats = _lab_match_stats(_read_reference_rgb(reference))
+        except (OSError, ValueError, RenderError) as exc:
+            raise RenderError(f"Could not read the Visual Bible color reference {reference}: {exc}") from exc
+    if color_stats is not None and frames is None:
+        still = Image.fromarray(
+            _match_lab_stats(np.asarray(still), color_stats[0], color_stats[1], spec.color_match_strength),
+            mode="RGB",
+        )
+        color_stats = None
+    elif color_stats is not None and frames is not None:
+        first_frame = next(frames)
+        color_source_stats = _match_lab_source_stats(np.asarray(first_frame))
+        frames = itertools.chain((first_frame,), frames)
     atmo = Atmosphere(spec.atmosphere, W, H, fps, spec.seed, spec.atmosphere_intensity)
     mfx = MotionFX(spec.animation, W, H, fps, spec.duration, spec.seed, spec.gate_weave)
     resample = Image.BICUBIC if spec.resample == "bicubic" else Image.BILINEAR
@@ -1609,6 +1848,12 @@ def _render_scene_base(spec: SceneRenderSpec, progress: Optional[Callable[[float
                 if should_cancel and i % 10 == 0 and should_cancel():
                     raise Cancelled("render cancelled")
                 base = next(frames) if frames is not None else still
+                if color_stats is not None:
+                    base = Image.fromarray(
+                        _match_lab_stats(np.asarray(base), color_stats[0], color_stats[1],
+                                         spec.color_match_strength, color_source_stats),
+                        mode="RGB",
+                    )
                 tn = i / max(1, n_frames - 1)
                 quad = camera_quad(move, tn, i / fps, SW, SH, intensity, spec.seed, spec.reverse)
                 quad = mfx.adjust_quad(quad, i / fps, SW, SH)
@@ -2272,12 +2517,7 @@ def make_autoclip_short(video_in: Path, out: Path, start: float, end: float,
     duration = end - start
     out.parent.mkdir(parents=True, exist_ok=True)
     crop_w = min(source_w, max(2, int(source_h * 9 / 16)))
-    face_detector = None
-    cascade_path = getattr(getattr(cv2, "data", None), "haarcascades", None)
-    if cascade_path and hasattr(cv2, "CascadeClassifier"):
-        candidate = cv2.CascadeClassifier(str(Path(cascade_path) / "haarcascade_frontalface_default.xml"))
-        if not candidate.empty():
-            face_detector = candidate
+    _detector_name, face_detector = alignment.create_face_detector((source_w, source_h))
     sample_step = max(1, int(fps / 5))
     focal_points: List[Tuple[int, float]] = []
     first_frame = int(start * fps)
@@ -2290,9 +2530,7 @@ def make_autoclip_short(video_in: Path, out: Path, start: float, end: float,
             break
         if (frame_index - first_frame) % sample_step == 0:
             mono = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            faces = face_detector.detectMultiScale(
-                mono, scaleFactor=1.15, minNeighbors=4, minSize=(40, 40)
-            ) if face_detector is not None else ()
+            faces = face_detector(frame)
             if len(faces):
                 x, _, face_w, _ = max(faces, key=lambda item: item[2] * item[3])
                 center_x = x + face_w / 2

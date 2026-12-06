@@ -45,6 +45,54 @@
       "workflow_required": true,
       "model_family": "LatentSync 1.6"
     },
+    "pulid_flux_identity": {
+      "label": "PuLID-FLUX character identity lock",
+      "kind": "image",
+      "workflow_required": true,
+      "model_family": "PuLID-FLUX",
+      "required_nodes": ["PulidFluxModelLoader", "ApplyPulidFlux"],
+      "model_requirements": ["PuLID-FLUX weights", "InsightFace model"]
+    },
+    "ipadapter_faceid_plus_v2": {
+      "label": "IP-Adapter FaceID Plus v2",
+      "kind": "image",
+      "workflow_required": true,
+      "model_family": "IP-Adapter FaceID Plus v2",
+      "required_nodes": ["IPAdapterUnifiedLoaderFaceID", "IPAdapterFaceID"],
+      "model_requirements": ["IP-Adapter FaceID Plus v2 weights", "InsightFace model"]
+    },
+    "controlnet_depth_openpose_regional": {
+      "label": "ControlNet Depth / OpenPose + Regional Prompting",
+      "kind": "image",
+      "workflow_required": true,
+      "model_family": "ControlNet + regional conditioning",
+      "required_nodes": ["ControlNetLoader", "ControlNetApplyAdvanced"],
+      "model_requirements": ["Depth ControlNet", "OpenPose ControlNet", "pose preprocessor", "regional prompting nodes"]
+    },
+    "ic_light_relighting": {
+      "label": "IC-Light environment relighting",
+      "kind": "image",
+      "workflow_required": true,
+      "model_family": "IC-Light",
+      "required_nodes": ["ICLightApply"],
+      "model_requirements": ["IC-Light model weights"]
+    },
+    "wan22_gguf_low_vram": {
+      "label": "Wan 2.2 GGUF low-VRAM (Q4/Q8)",
+      "kind": "video",
+      "workflow_required": true,
+      "model_family": "Wan 2.2 GGUF",
+      "required_nodes": ["UnetLoaderGGUF", "WanVideoSampler"],
+      "model_requirements": ["User-installed Wan 2.2 GGUF Q4/Q8 weights", "4–8 step distilled model"]
+    },
+    "ltx2_distilled_low_vram": {
+      "label": "LTX-2 distilled low-VRAM (4–8 steps)",
+      "kind": "video",
+      "workflow_required": true,
+      "model_family": "LTX-2 distilled",
+      "required_nodes": ["LTXVModelLoader", "LTXVSampler"],
+      "model_requirements": ["User-installed LTX-2 distilled weights", "4–8 step workflow"]
+    },
     "video_object_edit": {
       "label": "Video object edit / inpaint",
       "kind": "video_edit",

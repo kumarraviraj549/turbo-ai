@@ -55,7 +55,8 @@ def can_spend_paid_video(project_settings: dict, estimate_usd: float) -> bool:
 def export_flow_pack(scene, image_path: Path, out_path: Path, *, plan=None,
                      visual_bible: Optional[dict] = None, references: Optional[dict] = None,
                      scene_index: int = 0, aspect_ratio: str = "16:9",
-                     last_frame: Optional[Path] = None) -> Path:
+                     last_frame: Optional[Path] = None,
+                     world_state_tags: Optional[List[str]] = None) -> Path:
     """Creates a manual Google Flow import pack; no browser or Google web UI automation."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     characters = {
@@ -82,6 +83,27 @@ def export_flow_pack(scene, image_path: Path, out_path: Path, *, plan=None,
     aspect_match = re.search(r"(\d{1,2})\s*[:x]\s*(\d{1,2})", str(aspect_ratio), re.IGNORECASE)
     if aspect_match:
         aspect_ratio = f"{aspect_match.group(1)}:{aspect_match.group(2)}"
+    world_state = [str(tag) for tag in (world_state_tags or []) if str(tag).strip()]
+    if str(getattr(scene, "continuity_mode", "jump_to")) == "extend":
+        continuity_prompt = (
+            "Continue prior physical motion seamlessly from its exact ending position; preserve momentum, "
+            "identity, wardrobe, environment, lighting and screen direction."
+        )
+    else:
+        continuity_prompt = (
+            "Use a new camera angle in the same moment while preserving character, environment, lighting and axis continuity."
+        )
+    eyeline = str(getattr(scene, "eyeline_direction", "center"))
+    if eyeline in ("left", "right"):
+        continuity_prompt += f" Preserve the {eyeline}-facing eyeline."
+    camera_action_prompt = " ".join(filter(None, [
+        getattr(scene, "video_prompt", ""), getattr(scene, "subject", ""),
+        getattr(scene, "action", ""), getattr(scene, "mood", ""),
+        ("Persistent world state: " + "; ".join(world_state) + ".") if world_state else "",
+        continuity_prompt,
+        ("Bridge the supplied start and end keyframes in one continuous shot; preserve screen direction, "
+         "identity, wardrobe, environment and lighting.") if last_frame else "",
+    ]))
     pack = {
         "provider": "Google Flow / Google Vids",
         "automation": False,
@@ -95,6 +117,12 @@ def export_flow_pack(scene, image_path: Path, out_path: Path, *, plan=None,
             "treatment across adjacent scenes. Match the storyboard order; do not add text or logos."
         ),
         "first_frame": str(image_path),
+        "start_keyframe": str(image_path),
+        "end_keyframe": str(last_frame) if last_frame else "",
+        "keyframe_mode": "first_last" if last_frame else "first_frame",
+        "world_state_tags": world_state,
+        "continuity_mode": str(getattr(scene, "continuity_mode", "jump_to")),
+        "eyeline_direction": eyeline,
         "last_frame_guidance": str(last_frame) if last_frame else (
             "End on a composition that can bridge into the next storyboard scene."
         ),
@@ -113,10 +141,8 @@ def export_flow_pack(scene, image_path: Path, out_path: Path, *, plan=None,
             if name.casefold() in {str(value).casefold() for value in (getattr(scene, "objects", []) or [])}
         },
         "shot_purpose": getattr(scene, "purpose", ""),
-        "prompt": " ".join(filter(None, [
-            getattr(scene, "video_prompt", ""), getattr(scene, "subject", ""),
-            getattr(scene, "action", ""), getattr(scene, "mood", ""),
-        ])),
+        "prompt": camera_action_prompt,
+        "camera_action_prompt": camera_action_prompt,
         "shot": getattr(scene, "shot_type", ""),
         "lens": getattr(scene, "lens", ""),
         "camera": getattr(scene, "camera_move", ""),

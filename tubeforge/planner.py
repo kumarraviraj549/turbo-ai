@@ -6,6 +6,7 @@ Also: Auto Cinematic Mode (AI picks settings), script import, prompt enhancement
 import concurrent.futures as cf
 import hashlib
 import json
+import math
 import re
 import uuid
 from typing import Any, Callable, Dict, List, Optional
@@ -171,6 +172,14 @@ class Scene(BaseModel):
     chapter: str = "Chapter 1"
     purpose: str = ""
     narration: str = ""
+    screenplay_heading: str = ""
+    subtext: str = ""
+    dramatic_pause_sec: float = 0.0
+    continuity_mode: str = "jump_to"
+    eyeline_direction: str = "center"
+    world_state_tags: List[str] = Field(default_factory=list)
+    world_state_clears: List[str] = Field(default_factory=list)
+    shot_tier: int = 0
     is_hero_scene: bool = False
     hero_clip: str = ""
     dialogue: List[DialogueLine] = Field(default_factory=list)
@@ -201,6 +210,11 @@ class Scene(BaseModel):
     music_cue: str = ""
     sfx: str = "none"
     ambience: str = "none"
+    audio_lead_in_sec: float = 0.0
+    audio_trail_out_sec: float = 0.0
+    room_tone_db: float = 0.0
+    stereo_pan: float = 0.0
+    acoustic_space: str = "auto"
     overlay_text: str = ""
     overlay_kind: str = "Title"
     characters: List[str] = Field(default_factory=list)
@@ -248,6 +262,35 @@ class Scene(BaseModel):
             return [item.strip() for item in value.split(",") if item.strip()]
         return [_s(item) for item in value if _s(item)]
 
+    @field_validator("world_state_tags", "world_state_clears", mode="before")
+    @classmethod
+    def _world_state_list(cls, value):
+        if not value:
+            return []
+        if isinstance(value, str):
+            value = [item.strip() for item in value.split(",")]
+        return list(dict.fromkeys(_s(item)[:160] for item in value if _s(item)))
+
+    @field_validator("continuity_mode", mode="before")
+    @classmethod
+    def _continuity_mode(cls, value):
+        value = str(value or "jump_to").strip().lower()
+        return value if value in ("extend", "jump_to") else "jump_to"
+
+    @field_validator("eyeline_direction", mode="before")
+    @classmethod
+    def _eyeline_direction(cls, value):
+        value = str(value or "center").strip().lower()
+        return value if value in ("left", "right", "center", "camera") else "center"
+
+    @field_validator("dramatic_pause_sec", mode="before")
+    @classmethod
+    def _dramatic_pause(cls, value):
+        try:
+            return min(30.0, max(0.0, float(value or 0.0)))
+        except (TypeError, ValueError):
+            return 0.0
+
     @field_validator("duration", mode="before")
     @classmethod
     def _dur(cls, v):
@@ -256,7 +299,43 @@ class Scene(BaseModel):
         except (IndexError, ValueError):
             return 0.0
 
-    @field_validator("title", "act", "purpose", "narration", "emotion", "image_prompt", "video_prompt", "negative_prompt",
+    @field_validator("audio_lead_in_sec", "audio_trail_out_sec", "room_tone_db", "stereo_pan", mode="before")
+    @classmethod
+    def _audio_float(cls, value):
+        try:
+            number = float(value or 0.0)
+            return number if math.isfinite(number) else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+
+    @field_validator("audio_lead_in_sec", mode="after")
+    @classmethod
+    def _audio_lead_range(cls, value):
+        return float(min(2.0, max(0.0, value)))
+
+    @field_validator("audio_trail_out_sec", mode="after")
+    @classmethod
+    def _audio_trail_range(cls, value):
+        return float(min(3.0, max(0.0, value)))
+
+    @field_validator("room_tone_db", mode="after")
+    @classmethod
+    def _room_tone_range(cls, value):
+        return float(min(0.0, max(-80.0, value)))
+
+    @field_validator("stereo_pan", mode="after")
+    @classmethod
+    def _stereo_pan_range(cls, value):
+        return float(min(1.0, max(-1.0, value)))
+
+    @field_validator("acoustic_space", mode="before")
+    @classmethod
+    def _acoustic_space(cls, value):
+        value = str(value or "auto").strip().lower()
+        return value if value in ("auto", "dry", "small_room", "large_hall", "outdoor_street",
+                                  "forest", "cave", "car_interior", "phone_call") else "auto"
+
+    @field_validator("title", "act", "purpose", "narration", "screenplay_heading", "subtext", "emotion", "image_prompt", "video_prompt", "negative_prompt",
                      "camera_position", "depth_of_field", "background_activity", "movement_direction",
                      "opening_frame", "ending_frame", "generation_method",
                      "overlay_text", "environment", "stock_query", "music_cue", mode="before")
@@ -289,6 +368,10 @@ class Scene(BaseModel):
         if self.duration <= 0:
             self.duration = default_duration
         self.duration = float(min(30.0, max(2.0, self.duration)))
+        self.audio_lead_in_sec = float(min(2.0, max(0.0, self.audio_lead_in_sec)))
+        self.audio_trail_out_sec = float(min(3.0, max(0.0, self.audio_trail_out_sec)))
+        self.room_tone_db = float(min(0.0, max(-80.0, self.room_tone_db)))
+        self.stereo_pan = float(min(1.0, max(-1.0, self.stereo_pan)))
         if not self.stock_query:
             self.stock_query = " ".join(re.findall(r"[A-Za-z]+", self.image_prompt)[:4])
         if not self.video_prompt:
@@ -366,7 +449,7 @@ VOCAB = (
 
 def _treatment_prompt(idea: str, style: str, n: int, dur: float, language: str, tone: str, audience: str,
                       extra: str, channel_name: str = "", voice_branding: bool = False,
-                      target_minutes: float = 0.0) -> str:
+                      target_minutes: float = 0.0, production_mode: str = "youtube_narrated") -> str:
     if target_minutes <= 0.0:
         target_minutes = (n * dur) / 60.0
     total_words = int(target_minutes * 60 * WORDS_PER_SEC)
@@ -386,10 +469,16 @@ def _treatment_prompt(idea: str, style: str, n: int, dur: float, language: str, 
         f"- Each scene is approximately {dur:.1f} seconds long, requiring ~{words_per_scene} spoken words per scene (~{total_words} words total).\n"
     )
 
+    screenplay_instruction = (
+        "\nPRODUCTION MODE: CINEMA SCREENPLAY. Plan visual, character-led scenes with concise Fountain-style "
+        "scene headings, physical action, playable subtext, dialogue, and deliberate dramatic pauses. Do not rely "
+        "on explanatory voice-over; coverage will be split into multiple shots.\n"
+        if production_mode == "cinema_screenplay" else ""
+    )
     return (
         f"Create a cinematic film treatment.\nIDEA: {idea}\nVISUAL STYLE: {style}\nTONE: {tone or 'cinematic'}\n"
         f"AUDIENCE: {audience or 'general YouTube audience'}\nLANGUAGE for narration/titles: {language}\n"
-        f"SCENES: exactly {n} (each ~{dur:.1f}s).\n{brand_instr}{timing_instr}{extra}\n"
+        f"SCENES: exactly {n} (each ~{dur:.1f}s).\n{screenplay_instruction}{brand_instr}{timing_instr}{extra}\n"
         "Return JSON with keys: title, logline, genre, hook (first-5-seconds hook line), storyline (6-10 sentences "
         "with a clear beginning, rising conflict, climax and resolution), characters (array of {id, name, role, look, "
         "age_range, face, hair, eye_colour, body_proportions, clothing, accessories, distinctive_features, "
@@ -406,7 +495,8 @@ def _treatment_prompt(idea: str, style: str, n: int, dur: float, language: str, 
 
 def _scenes_prompt(treat: dict, style: str, beats: List[str], start_index: int, total: int, dur: float,
                    language: str, prev_summary: str, fixed_narration: Optional[List[str]] = None,
-                   channel_name: str = "", voice_branding: bool = False) -> str:
+                   channel_name: str = "", voice_branding: bool = False,
+                   production_mode: str = "youtube_narrated") -> str:
     chars = "\n".join(
         "- " + c.get("name", "") + ": " + "; ".join(
             str(c.get(key, "")).strip() for key in
@@ -437,8 +527,15 @@ def _scenes_prompt(treat: dict, style: str, beats: List[str], start_index: int, 
         if start_index + len(beats) >= total:
             brand_notes += f" In Scene {total} (final scene) narration, include a smooth call to like and subscribe to '{channel_name.strip()}'."
 
-    narr_rule = (f"narration: {language}, about {words} words (it is spoken over a {dur:.1f}s shot), vivid, "
-                 f"cinematic, no scene numbers.{brand_notes}")
+    if production_mode == "cinema_screenplay":
+        narr_rule = (
+            "narration: empty unless essential; dialogue carries character intent, not exposition. "
+            "Include screenplay_heading, subtext, dramatic_pause_sec, action and dialogue. "
+            "Keep action playable and visual; use dialogue only where dramatically motivated."
+        )
+    else:
+        narr_rule = (f"narration: {language}, about {words} words (it is spoken over a {dur:.1f}s shot), vivid, "
+                     f"cinematic, no scene numbers.{brand_notes}")
     if fixed_narration:
         narr_rule = "narration: copy the provided narration EXACTLY, do not change a word"
         beat_lines = "\n".join(f"{start_index + i + 1}. NARRATION: {t}" for i, t in enumerate(fixed_narration))
@@ -452,7 +549,9 @@ def _scenes_prompt(treat: dict, style: str, beats: List[str], start_index: int, 
         f"Write scenes {start_index + 1}-{start_index + len(beats)} of {total} for these beats:\n{beat_lines}\n\n"
         f"Return JSON {{\"scenes\": [...]}} with EXACTLY {len(beats)} objects in order. Each object keys: title, act, "
         "purpose (why this shot matters in the story), "
-        f"{narr_rule}; dialogue (array of {{speaker, line}}, optional, short); emotion; image_prompt (60-90 words, "
+        f"{narr_rule}; screenplay_heading; subtext; dramatic_pause_sec; dialogue (array of {{speaker, line}}, optional, short); "
+        "continuity_mode (extend or jump_to); eyeline_direction (left, right, center, camera); "
+        "world_state_tags and world_state_clears (arrays of persistent physical-state strings); emotion; image_prompt (60-90 words, "
         "a single frozen cinematic frame: subject, action, composition, lens, lighting, colour, mood, background, "
         "repeat the exact character look text for any character shown, no text/logos); video_prompt (motion "
         "description for an AI video model: subject motion + camera motion); negative_prompt (comma list of things "
@@ -561,6 +660,193 @@ def split_script(script: str, n: int) -> List[str]:
     return out
 
 
+class ScreenplayBeat(BaseModel):
+    heading: str = ""
+    action: str = ""
+    dialogue: List[DialogueLine] = Field(default_factory=list)
+    subtext: str = ""
+    pause_duration_sec: float = 0.0
+    world_state_tags: List[str] = Field(default_factory=list)
+    world_state_clears: List[str] = Field(default_factory=list)
+
+
+_FOUNTAIN_HEADING = re.compile(r"^(?:INT\.|EXT\.|INT/EXT\.|I/E\.)\s+", re.IGNORECASE)
+_PAUSE_LINE = re.compile(r"^\[?\s*(?:dramatic\s+)?pause(?:\s*[:=]?\s*(\d+(?:\.\d+)?)\s*s?)?\s*\]?$", re.IGNORECASE)
+
+
+def parse_fountain_screenplay(text: str) -> List[ScreenplayBeat]:
+    """Parse common Fountain scene headings, action, character cues, dialogue and optional annotations."""
+    beats: List[ScreenplayBeat] = []
+    current: Optional[dict] = None
+    speaker = ""
+    dialogue_lines: List[str] = []
+    action_lines: List[str] = []
+    subtext_lines: List[str] = []
+    current_pause = 0.0
+    states: List[str] = []
+    clears: List[str] = []
+
+    def finish_dialogue():
+        nonlocal speaker, dialogue_lines
+        line = " ".join(part.strip() for part in dialogue_lines if part.strip()).strip()
+        if speaker and line and current is not None:
+            current["dialogue"].append(DialogueLine(speaker=speaker, line=line))
+        speaker, dialogue_lines = "", []
+
+    def finish_beat():
+        nonlocal current, action_lines, subtext_lines, current_pause, states, clears
+        finish_dialogue()
+        if current is None:
+            return
+        current["action"] = " ".join(action_lines).strip()
+        current["subtext"] = " ".join(subtext_lines).strip()
+        current["pause_duration_sec"] = current_pause
+        current["world_state_tags"] = states
+        current["world_state_clears"] = clears
+        if current["heading"] or current["action"] or current["dialogue"]:
+            beats.append(ScreenplayBeat(**current))
+        current, action_lines, subtext_lines = None, [], []
+        current_pause, states, clears = 0.0, [], []
+
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            finish_dialogue()
+            continue
+        if line.casefold() in {"fade in:", "cut to:", "fade out.", "the end"}:
+            finish_dialogue()
+            continue
+        if _FOUNTAIN_HEADING.match(line):
+            finish_beat()
+            current = {"heading": line, "dialogue": []}
+            continue
+        if current is None:
+            current = {"heading": "", "dialogue": []}
+        pause = _PAUSE_LINE.match(line)
+        if pause:
+            finish_dialogue()
+            current_pause = float(pause.group(1) or 1.0)
+            continue
+        if line.casefold().startswith("subtext:"):
+            finish_dialogue()
+            subtext_lines.append(line.split(":", 1)[1].strip())
+            continue
+        if line.casefold().startswith("state:"):
+            finish_dialogue()
+            state = line.split(":", 1)[1].strip()
+            if state:
+                states.append(state)
+            continue
+        if line.casefold().startswith("clear:"):
+            finish_dialogue()
+            state = line.split(":", 1)[1].strip()
+            if state:
+                clears.append(state)
+            continue
+        cue = re.fullmatch(r"[A-Z][A-Z0-9 .()'-]{0,48}", line)
+        if cue and not _FOUNTAIN_HEADING.match(line) and line.casefold() not in {
+            "fade in:", "cut to:", "fade out.", "the end",
+        }:
+            finish_dialogue()
+            speaker = re.sub(r"\s*\([^)]*\)\s*$", "", line).strip()
+            continue
+        if speaker:
+            dialogue_lines.append(line)
+        else:
+            action_lines.append(line)
+    finish_beat()
+    return beats
+
+
+def _coverage_scenes(scene: Scene, duration: float) -> List[Scene]:
+    """Split a dramatic beat into short, editable coverage shots without creating narration slides."""
+    dialogue = list(scene.dialogue)
+    speakers = list(dict.fromkeys(line.speaker for line in dialogue if line.speaker))
+    primary = speakers[0] if speakers else (scene.characters[0] if scene.characters else "Subject")
+    secondary = speakers[1] if len(speakers) > 1 else primary
+    action = scene.action or scene.purpose or scene.title
+    heading = scene.screenplay_heading or scene.environment or "the established location"
+    coverage = [
+        ("Establishing", "Wide establishing", "center", [], f"Establish {heading}; {action}"),
+        (f"Over-the-Shoulder · {primary}", "Over the shoulder", "left", dialogue[:1],
+         f"Over the shoulder of {primary}, listening as the exchange begins; {action}"),
+        (f"Close-Up · {secondary}", "Close-up", "right", dialogue[1:] or dialogue[:1],
+         f"Close on {secondary}'s face as the words land; reveal subtext through expression, not narration."),
+        (f"Silent Reaction · {primary}", "Close-up", "left", [],
+         f"Hold on {primary}'s silent reaction after the line; {scene.subtext or 'let the pause carry the emotion'}."),
+    ]
+    visible_prop = re.search(r"\b(key|letter|photograph|photo|phone|watch|ring|glasses|weapon|map|door|glass)\b",
+                             f"{action} {scene.image_prompt}", re.IGNORECASE)
+    if visible_prop:
+        coverage.append((f"Prop Insert · {visible_prop.group(1).title()}", "Insert detail", "center", [],
+                         f"Insert detail of the {visible_prop.group(1)}; show its physical state and relation to the action."))
+    count = len(coverage)
+    shot_duration = max(2.0, min(30.0, float(duration or scene.duration or 6.0) / count))
+    shots = []
+    for index, (suffix, shot_type, eyeline, lines, shot_action) in enumerate(coverage):
+        clone = scene.model_copy(deep=True)
+        clone.id = uuid.uuid4().hex[:8]
+        clone.title = f"{scene.title or 'Screenplay beat'} · {suffix}"[:160]
+        clone.duration = max(shot_duration, scene.dramatic_pause_sec) \
+            if suffix.startswith("Silent Reaction") else shot_duration
+        clone.shot_type = cinema.closest(shot_type, cinema.SHOT_TYPES, "Close-up")
+        if suffix.startswith("Over-the-Shoulder"):
+            clone.camera_angle = "Over-the-shoulder"
+        clone.eyeline_direction = eyeline
+        clone.action = shot_action
+        clone.narration = ""
+        clone.dialogue = lines
+        clone.image_prompt = (
+            f"{heading}. {shot_action}. {scene.subtext} Cinematic coverage, {clone.shot_type.lower()}, "
+            f"preserve character, wardrobe, environment and lighting continuity."
+        )[:1800]
+        clone.video_prompt = (
+            f"Shot coverage: {suffix}. {shot_action}. Camera: {clone.camera_move}. "
+            f"Preserve the same moment, character positions, lighting and screen direction."
+        )[:1800]
+        if index:
+            clone.overlay_text = ""
+            clone.overlay_kind = "Title"
+        shots.append(clone)
+    return shots
+
+
+def plan_from_fountain(text: str, idea: str, style: str = "Hollywood Blockbuster",
+                       scene_duration: float = 6.0, max_scenes: int = MAX_SCENES) -> CinematicPlan:
+    beats = parse_fountain_screenplay(text)
+    if not beats:
+        raise ValueError("No screenplay beats found. Add an INT./EXT. scene heading or action/dialogue.")
+    scenes: List[Scene] = []
+    for beat_index, beat in enumerate(beats):
+        if len(scenes) >= max_scenes:
+            break
+        character_names = list(dict.fromkeys(line.speaker for line in beat.dialogue if line.speaker))
+        title = beat.heading or f"Screenplay beat {beat_index + 1}"
+        base = Scene(
+            title=title, screenplay_heading=beat.heading, action=beat.action, subtext=beat.subtext,
+            dramatic_pause_sec=beat.pause_duration_sec, dialogue=beat.dialogue,
+            characters=character_names, duration=scene_duration, continuity_mode="jump_to",
+            world_state_tags=beat.world_state_tags, world_state_clears=beat.world_state_clears,
+            narration="",
+        ).normalise(style, scene_duration)
+        coverage = _coverage_scenes(base, scene_duration)
+        if len(scenes) + len(coverage) > max_scenes:
+            break
+        scenes.extend(coverage)
+    for index, scene in enumerate(scenes):
+        if index:
+            scene.continuity_mode = "jump_to"
+    title = idea or next((beat.heading for beat in beats if beat.heading), "Untitled screenplay")
+    return CinematicPlan(
+        title=title[:160], logline=idea, storyline=str(text or "")[:6000],
+        characters=[
+            Character(name=name, role="Screenplay character")
+            for name in dict.fromkeys(line.speaker for beat in beats for line in beat.dialogue if line.speaker)
+        ],
+        scenes=scenes[:max_scenes],
+    )
+
+
 def generate_plan(
     idea: str,
     style: str = "Hollywood Blockbuster",
@@ -578,8 +864,11 @@ def generate_plan(
     channel_name: str = "",
     voice_branding: bool = False,
     target_minutes: float = 0.0,
+    production_mode: str = "youtube_narrated",
 ) -> CinematicPlan:
     n_scenes = int(max(1, min(MAX_SCENES, n_scenes)))
+    if production_mode == "cinema_screenplay":
+        n_scenes = min(n_scenes, MAX_SCENES // 5)
     fixed: Optional[List[str]] = None
     if script.strip():
         fixed = split_script(script, n_scenes)
@@ -599,7 +888,8 @@ def generate_plan(
     treat, model_a = llm.complete_json(
         SYSTEM,
         _treatment_prompt(idea, style, n_scenes, scene_duration, language, tone, audience, extra,
-                          channel_name=channel_name, voice_branding=voice_branding, target_minutes=target_minutes),
+                          channel_name=channel_name, voice_branding=voice_branding, target_minutes=target_minutes,
+                          production_mode=production_mode),
         task="creative", max_tokens=min(16000, 3500 + n_scenes * 90), temperature=0.85,
         validate=validate_treat, log=log)
     beats = [_s(b) for b in treat.get("beats", [])][:n_scenes]
@@ -630,7 +920,8 @@ def generate_plan(
         data, model = llm.complete_json(
             SYSTEM,
             _scenes_prompt(treat, style, b_beats, idxs[0], n_scenes, scene_duration, language, prev, b_fixed,
-                           channel_name=channel_name, voice_branding=voice_branding),
+                           channel_name=channel_name, voice_branding=voice_branding,
+                           production_mode=production_mode),
             task="scenes", max_tokens=min(12000, 900 + 520 * len(idxs)), temperature=0.75, validate=validate, log=log,
             start_provider=rotation[bi % len(rotation)])
         plan.models_used.append(model)
@@ -675,6 +966,9 @@ def generate_plan(
         for sc, txt in zip(scenes, fixed):
             sc.narration = txt
     plan.scenes = scenes[:n_scenes]
+    if production_mode == "cinema_screenplay":
+        plan.scenes = [shot for scene in plan.scenes for shot in _coverage_scenes(scene, scene_duration)]
+        plan.scenes = plan.scenes[:MAX_SCENES]
     if plan.scenes and not plan.scenes[0].overlay_text:
         plan.scenes[0].overlay_text = plan.title
         plan.scenes[0].overlay_kind = "Title"

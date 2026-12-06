@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import shutil
 import time
 import uuid
 from pathlib import Path
@@ -287,6 +288,22 @@ def analyze_continuity(project) -> dict:
         })
 
     for index, scene in enumerate(plan.scenes):
+        if index:
+            previous = plan.scenes[index - 1]
+            prior_speakers = {line.speaker.casefold() for line in previous.dialogue if line.speaker}
+            current_speakers = {line.speaker.casefold() for line in scene.dialogue if line.speaker}
+            same_exchange = bool(prior_speakers and current_speakers and (
+                prior_speakers.intersection(current_speakers) or
+                (previous.environment and previous.environment.casefold() == scene.environment.casefold())
+            ))
+            if (same_exchange and previous.eyeline_direction in ("left", "right")
+                    and scene.eyeline_direction == previous.eyeline_direction):
+                add(
+                    scene, "eyeline_axis",
+                    f"Adjacent dialogue shots both look {scene.eyeline_direction}; the screen-space line may cross.",
+                    "Confirm both cameras remain on the same side of the action axis, or deliberately re-establish the geography.",
+                    0.72,
+                )
         for name in scene.characters:
             key = name.casefold()
             if key not in character_names:
@@ -372,6 +389,223 @@ def analyze_continuity(project) -> dict:
     return report
 
 
+def world_state_for_scene(plan: planner.CinematicPlan, scene_index: int) -> List[str]:
+    """Resolve persistent physical state in order, applying explicit clears before each scene."""
+    state: Dict[str, str] = {}
+    for scene in plan.scenes[:max(0, int(scene_index)) + 1]:
+        for clear in scene.world_state_clears:
+            state.pop(clear.casefold(), None)
+        for tag in scene.world_state_tags:
+            state[tag.casefold()] = tag
+    return list(state.values())
+
+
+def world_state_prompt(plan: planner.CinematicPlan, scene_index: int) -> str:
+    tags = world_state_for_scene(plan, scene_index)
+    return ("Persistent continuity state: " + "; ".join(tags) + "."
+            if tags else "")
+
+
+def continuity_prompt(scene: planner.Scene) -> str:
+    if scene.continuity_mode == "extend":
+        continuity = (
+            "Continue the prior shot's physical motion from its exact ending position; preserve momentum, "
+            "character identity, wardrobe, environment, lighting and screen direction."
+        )
+    else:
+        continuity = (
+            "New camera angle in the same story moment; preserve character identity, wardrobe, environment "
+            "geography, lighting direction and action-axis continuity."
+        )
+    if scene.eyeline_direction in ("left", "right"):
+        continuity += f" Maintain the character's {scene.eyeline_direction}-facing eyeline."
+    elif scene.eyeline_direction == "camera":
+        continuity += " The character looks directly into the camera."
+    return continuity
+
+
+def shot_tier_targets(scene_count: int) -> Dict[int, int]:
+    count = max(0, int(scene_count))
+    if not count:
+        return {1: 0, 2: 0, 3: 0}
+    ratios = {1: 0.30, 2: 0.45, 3: 0.25}
+    targets = {tier: int(count * ratio) for tier, ratio in ratios.items()}
+    for tier in sorted(ratios, key=lambda value: (-(count * ratios[value] - targets[value]), value)):
+        if sum(targets.values()) >= count:
+            break
+        targets[tier] += 1
+    if count >= 3:
+        for tier in (1, 2, 3):
+            if targets[tier] == 0:
+                donor = max((key for key in targets if targets[key] > 1),
+                            key=lambda key: targets[key])
+                targets[donor] -= 1
+                targets[tier] += 1
+    return targets
+
+
+def route_shot_tiers(scenes: List[planner.Scene]) -> List[int]:
+    """Deterministically assign balanced tiers, using shot intent to rank scenes within each tier."""
+    count = len(scenes)
+    targets = shot_tier_targets(count)
+    if not count:
+        return []
+    tier_terms = {
+        1: ("hero", "action", "dialogue", "talk", "close-up", "close up", "chase", "confront", "reveal"),
+        2: ("establish", "wide", "landscape", "atmosphere", "environment", "journey", "exterior", "city"),
+        3: ("insert", "reaction", "prop", "detail", "macro", "cutaway", "object", "hands", "silent"),
+    }
+
+    def score(scene: planner.Scene, tier: int) -> int:
+        text = " ".join((scene.title, scene.purpose, scene.subject, scene.action, scene.shot_type,
+                         scene.image_prompt, scene.video_prompt)).casefold()
+        value = sum(3 for term in tier_terms[tier] if term in text)
+        if tier == 1 and (scene.is_hero_scene or scene.dialogue):
+            value += 5
+        if tier == 2 and "wide" in scene.shot_type.casefold():
+            value += 4
+        if tier == 3 and not scene.dialogue and any(term in text for term in ("insert", "reaction", "prop", "detail")):
+            value += 4
+        return value
+
+    assigned: Dict[int, int] = {}
+    available = set(range(count))
+    for tier in (1, 2, 3):
+        ranked = sorted(available, key=lambda index: (-score(scenes[index], tier), index))
+        chosen = ranked[:targets[tier]]
+        for index in chosen:
+            assigned[index] = tier
+        available.difference_update(chosen)
+    return [assigned[index] for index in range(count)]
+
+
+def assign_shot_tiers(plan: planner.CinematicPlan, settings: Optional[dict] = None) -> Dict[int, int]:
+    """Apply $0 routes only: local ComfyUI or manual Flow, DepthFlow/parallax, and local motion."""
+    settings = settings or {}
+    tiers = route_shot_tiers(plan.scenes)
+    workflow_path = Path(str(settings.get("comfyui_workflow_json", "")))
+    local_comfy = False
+    if settings.get("comfyui_url") and workflow_path.is_file():
+        from . import comfyui_bridge
+        try:
+            comfyui_bridge.validate_endpoint(str(settings["comfyui_url"]), allow_remote=False)
+            local_comfy = True
+        except ValueError:
+            local_comfy = False
+    for scene, tier in zip(plan.scenes, tiers):
+        scene.shot_tier = tier
+        scene.is_hero_scene = tier == 1
+        if tier == 1:
+            scene.source = "comfyui_local" if local_comfy else "flow_manual"
+            scene.video_source = "original_motion"
+        elif tier == 2:
+            if scene.source in ("flow_manual", "comfyui_local", "comfyui_remote", "ai_video"):
+                scene.source = "original_motion"
+            scene.video_source = "depthflow_3d"
+        else:
+            if scene.source in ("flow_manual", "comfyui_local", "comfyui_remote", "ai_video"):
+                scene.source = "original_motion"
+            scene.video_source = "original_motion"
+            if scene.sfx == "none":
+                scene.sfx = "impact" if any(word in scene.action.casefold()
+                                             for word in ("hit", "slam", "break", "strike")) else "shimmer"
+    return {tier: tiers.count(tier) for tier in (1, 2, 3)}
+
+
+def propose_show_dont_tell_audit(project, scene_id: str, log=None) -> dict:
+    """Draft voice-over alternatives with the configured text model; never edits a scene."""
+    plan = project.plan
+    scene = next((item for item in plan.scenes if item.id == scene_id), None) if plan else None
+    if scene is None:
+        raise ValueError("Select a scene before running the Show-Don't-Tell audit.")
+    if not scene.narration.strip():
+        raise ValueError("The selected scene has no narration to audit.")
+    context = {
+        "scene_id": scene.id, "title": scene.title,
+        "narration": scene.narration[:2000],
+        "visible_prompt": (scene.image_prompt + "\n" + scene.video_prompt)[:4000],
+        "characters": scene.characters, "environment": scene.environment, "action": scene.action,
+    }
+    def validate(data):
+        raw_findings = data.get("findings") if isinstance(data, dict) else None
+        if not isinstance(raw_findings, list):
+            raise ValueError("Show-Don't-Tell audit returned an invalid findings list.")
+        findings = []
+        for item in raw_findings[:3]:
+            if not isinstance(item, dict):
+                continue
+            replacement = str(item.get("replacement_narration", "")).strip()[:1000]
+            if not replacement:
+                continue
+            overlaps = item.get("visible_overlap", [])
+            if not isinstance(overlaps, list):
+                overlaps = [overlaps] if overlaps else []
+            findings.append({
+                "id": uuid.uuid4().hex[:12], "scene_id": scene.id,
+                "original_narration": scene.narration,
+                "visible_overlap": [str(value)[:80] for value in overlaps[:8]],
+                "rationale": str(item.get("rationale", "")).strip()[:500],
+                "replacement_narration": replacement,
+                "visual_action_alternative": str(item.get("visual_action_alternative", "")).strip()[:700],
+                "status": "pending",
+            })
+        return {"findings": findings}
+    result, model = llm.complete_json(
+        "You are a screenplay editor. Compare narration only to visible action described in the supplied shot prompt. "
+        "Return strict JSON {findings:[{visible_overlap:[...],rationale,replacement_narration,visual_action_alternative}]}. "
+        "Only flag clearly redundant narration. Replacements must preserve story facts, remove visible-description "
+        "repetition, and shift to subtext, motive, consequence or a tighter action. Never edit or generate assets.",
+        "SCENE JSON:\n" + json.dumps(context, ensure_ascii=False),
+        task="fast", max_tokens=1200, temperature=0.2, validate=validate, log=log, use_cache=False,
+    )
+    report = {
+        "scene_id": scene.id, "model": model, "status": "pending",
+        "findings": result["findings"],
+    }
+    project.data.setdefault("film_director", {})["show_dont_tell"] = report
+    project.save()
+    return report
+
+
+def approve_show_dont_tell(project, finding_ids: List[str],
+                           visual_finding_ids: Optional[List[str]] = None) -> int:
+    """Apply only explicitly selected, still-current narration and optional action edits."""
+    report = (project.data.get("film_director") or {}).get("show_dont_tell") or {}
+    plan = project.plan
+    if plan is None:
+        raise ValueError("Generate a storyboard before approving narration edits.")
+    available = {item.get("id"): item for item in report.get("findings", [])}
+    selected = set(finding_ids)
+    selected_visual = set(visual_finding_ids or [])
+    if not selected or selected - set(available):
+        raise ValueError("Select current Show-Don't-Tell suggestions to approve.")
+    if selected_visual - selected:
+        raise ValueError("A visual alternative can only be approved with its narration finding.")
+    scene_by_id = {scene.id: scene for scene in plan.scenes}
+    applied = 0
+    for finding_id in selected:
+        finding = available[finding_id]
+        scene = scene_by_id.get(finding.get("scene_id"))
+        if scene is None or finding.get("status") != "pending":
+            raise ValueError("A selected narration suggestion is no longer available.")
+        if scene.narration != finding.get("original_narration"):
+            raise ValueError("The narration changed after the audit; run the audit again.")
+        scene.narration = finding["replacement_narration"]
+        if finding_id in selected_visual:
+            visual_alternative = str(finding.get("visual_action_alternative", "")).strip()
+            if not visual_alternative:
+                raise ValueError("The selected finding has no visual/action alternative.")
+            scene.action = visual_alternative
+            scene.image_prompt = " ".join(filter(None, (scene.image_prompt, visual_alternative)))[:2000]
+            scene.video_prompt = " ".join(filter(None, (scene.video_prompt, visual_alternative)))[:2000]
+        finding["status"] = "approved"
+        applied += 1
+    report["status"] = "approved" if all(item.get("status") == "approved" for item in report["findings"]) else "partially_approved"
+    project.set_plan(plan)
+    project.save()
+    return applied
+
+
 def scene_reference_paths(project, scene: planner.Scene) -> dict:
     """Return available image references by semantic role for compatible providers."""
     plan = project.plan
@@ -385,7 +619,12 @@ def scene_reference_paths(project, scene: planner.Scene) -> dict:
         str(item.get("name", "")).casefold(): item
         for item in bible.get("characters", []) if isinstance(item, dict)
     }
+    ingredient_selection = project.state(scene.id).get("ingredients")
+    selected_characters = ({str(name).casefold() for name in ingredient_selection.get("characters", [])}
+                           if isinstance(ingredient_selection, dict) else None)
     for name in scene.characters:
+        if selected_characters is not None and name.casefold() not in selected_characters:
+            continue
         item = characters.get(name.casefold())
         record = visual_characters.get(name.casefold(), {})
         path = record.get("referenceImagePath") or char_refs.get(name)
@@ -396,15 +635,49 @@ def scene_reference_paths(project, scene: planner.Scene) -> dict:
             references.setdefault("character", []).append(Path(path))
     environment = next((item for item in plan.environments
                         if item.name.casefold() == scene.environment.casefold()), None)
-    if environment:
+    if environment and (not isinstance(ingredient_selection, dict) or ingredient_selection.get("environment")):
         references["environment"] = [Path(path) for path in environment.reference_images
                                      if path and Path(path).is_file()]
     objects = {item.name.casefold(): item for item in plan.objects}
     references["object"] = [
         Path(path) for name in scene.objects if name.casefold() in objects
+        and (not isinstance(ingredient_selection, dict)
+             or name.casefold() in {str(value).casefold() for value in ingredient_selection.get("objects", [])})
         for path in objects[name.casefold()].reference_images if path and Path(path).is_file()
     ]
+    bible = project.data.get("visualBible") or {}
+    master = bible.get("masterReferencePath", "")
+    if (master and Path(master).is_file()
+            and (not isinstance(ingredient_selection, dict) or ingredient_selection.get("style"))):
+        references["style"] = [Path(master)]
     return references
+
+
+def save_ingredient_selection(project, scene_id: str, selection: dict) -> dict:
+    """Validate and persist selected Bible references; generation stays a separate user action."""
+    plan = project.plan
+    scene = next((item for item in plan.scenes if item.id == scene_id), None) if plan else None
+    if scene is None:
+        raise ValueError("Select an existing scene before saving keyframe ingredients.")
+    allowed_characters = {name.casefold(): name for name in scene.characters}
+    allowed_objects = {name.casefold(): name for name in scene.objects}
+    characters = [allowed_characters[str(name).casefold()] for name in selection.get("characters", [])
+                  if str(name).casefold() in allowed_characters]
+    objects = [allowed_objects[str(name).casefold()] for name in selection.get("objects", [])
+               if str(name).casefold() in allowed_objects]
+    if len(characters) != len(selection.get("characters", [])):
+        raise ValueError("Ingredient selection contains a character not assigned to this scene.")
+    if len(objects) != len(selection.get("objects", [])):
+        raise ValueError("Ingredient selection contains an object not assigned to this scene.")
+    saved = {
+        "characters": characters,
+        "environment": bool(selection.get("environment")) and bool(scene.environment),
+        "objects": objects,
+        "style": bool(selection.get("style")),
+    }
+    project.state(scene_id)["ingredients"] = saved
+    project.save()
+    return saved
 
 
 def use_previous_scene_final_frame(project, scene_id: str) -> Path:
@@ -432,6 +705,52 @@ def use_previous_scene_final_frame(project, scene_id: str) -> Path:
     project.state(scene_id)["continuity_source_scene_id"] = previous.id
     project.save()
     return target
+
+
+def use_trimmed_frame_as_continuity(project, source_scene_id: str, target_scene_id: str,
+                                    candidate: dict) -> dict:
+    """Lock a selected tail frame and switch to a trimmed derivative without touching the source clip."""
+    plan = project.plan
+    if plan is None:
+        raise ValueError("Generate a storyboard before preparing a trim-before-extend reference.")
+    source_index = next((i for i, scene in enumerate(plan.scenes) if scene.id == source_scene_id), None)
+    target_index = next((i for i, scene in enumerate(plan.scenes) if scene.id == target_scene_id), None)
+    if source_index is None or target_index != source_index + 1:
+        raise ValueError("The continuity frame must come from the immediately preceding scene.")
+    previous, target_scene = plan.scenes[source_index], plan.scenes[target_index]
+    source_path = existing_scene_clip(previous, project.state(previous.id))
+    frame_path = Path(str(candidate.get("path", "")))
+    if not source_path or not Path(source_path).is_file():
+        raise FileNotFoundError("The preceding scene has no available clip to trim.")
+    if not frame_path.is_file():
+        raise FileNotFoundError("The selected candidate frame is missing.")
+    timestamp = float(candidate.get("timestamp", -1.0))
+    fps = float(candidate.get("fps", 0.0))
+    if timestamp < 0 or fps <= 0:
+        raise ValueError("The selected frame has invalid timing metadata.")
+    from . import jobs
+    source = Path(source_path)
+    trimmed = source.with_name(f"{source.stem}_trimmed_{int(round(timestamp * 1000)):08d}.mp4")
+    jobs.trim_video_before_extend(source, trimmed, timestamp, fps)
+    reference_dir = project.scene_dir(target_scene_id) / "continuity_references"
+    reference_dir.mkdir(parents=True, exist_ok=True)
+    reference = reference_dir / f"{source_scene_id}_{int(round(timestamp * 1000)):08d}_selected.png"
+    temporary = reference.with_name(reference.stem + ".part.png")
+    shutil.copy2(frame_path, temporary)
+    temporary.replace(reference)
+    prior_state = project.state(previous.id)
+    prior_state.setdefault("trim_before_extend_sources", [])
+    prior_state["trim_before_extend_sources"].append({
+        "original": source_path, "trimmed": str(trimmed), "selected_timestamp": timestamp,
+    })
+    previous.hero_clip = str(trimmed)
+    next_state = project.state(target_scene_id)
+    next_state["continuity_first_frame"] = str(reference)
+    next_state["continuity_source_scene_id"] = source_scene_id
+    next_state["continuity_selected_timestamp"] = timestamp
+    project.set_plan(plan)
+    project.save()
+    return {"trimmed_clip": str(trimmed), "first_frame": str(reference), "timestamp": timestamp}
 
 
 def apply_actions(project, proposal_id: str, selected_action_ids: List[str]) -> dict:

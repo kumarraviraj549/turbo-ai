@@ -21,6 +21,24 @@ PRESETS = {
     )["presets"]
 }
 
+
+def validate_preset_catalog() -> dict:
+    """Validate local preset metadata before any network capability probe is requested."""
+    issues = []
+    valid_kinds = {"video", "image", "image_edit", "video_edit", "lipsync"}
+    for key, value in PRESETS.items():
+        if not isinstance(value, dict) or not str(value.get("label", "")).strip():
+            issues.append(f"{key}: missing label or preset definition")
+            continue
+        if value.get("kind") not in valid_kinds:
+            issues.append(f"{key}: unsupported workflow kind {value.get('kind')!r}")
+        if not isinstance(value.get("required_nodes", []), list):
+            issues.append(f"{key}: required_nodes must be a list")
+        if not isinstance(value.get("model_requirements", []), list):
+            issues.append(f"{key}: model_requirements must be a list")
+    return {"status": "invalid" if issues else "ready", "presets": len(PRESETS), "issues": issues}
+
+
 _POSITIVE_INPUTS = {"positive", "positive_prompt"}
 _NEGATIVE_INPUTS = {"negative", "negative_prompt"}
 
@@ -110,10 +128,50 @@ def load_profile(preset: str, workflow_path: Path) -> dict:
     return video.import_comfy_workflow(Path(workflow_path))
 
 
-def prepare_video_workflow(preset: str, workflow_path: Path, prompt: str) -> dict:
+def prepare_video_workflow(preset: str, workflow_path: Path, prompt: str,
+                           first_frame: Optional[Path] = None, base_url: str = "") -> dict:
     if PRESETS.get(preset, {}).get("kind") != "video":
         raise ValueError("Select a video preset for ComfyUI video generation.")
-    return _replace_prompt(load_profile(preset, workflow_path), prompt.strip())
+    workflow = _replace_prompt(load_profile(preset, workflow_path), prompt.strip())
+    if first_frame is not None:
+        if not base_url:
+            raise ValueError("A ComfyUI endpoint is required to upload the continuity first frame.")
+        workflow = _patch_first_frame(
+            workflow, _upload_input(base_url, Path(first_frame)),
+        )
+    return workflow
+
+
+def _patch_first_frame(workflow: dict, media_name: str) -> dict:
+    updated = copy.deepcopy(workflow)
+    generic_loaders = []
+    patched = False
+    for node in updated.values():
+        if not isinstance(node, dict) or not isinstance(node.get("inputs"), dict):
+            continue
+        class_type = str(node.get("class_type", "")).casefold()
+        inputs = node["inputs"]
+        keys = [
+            key for key, value in inputs.items()
+            if any(token in str(key).casefold() for token in ("first_frame", "start_frame", "first_image", "start_image"))
+            and isinstance(value, (str, type(None)))
+        ]
+        if keys:
+            for key in keys:
+                inputs[key] = media_name
+            patched = True
+        elif "loadimage" in class_type and isinstance(inputs.get("image"), (str, type(None))):
+            generic_loaders.append(inputs)
+    if patched:
+        return updated
+    if len(generic_loaders) == 1:
+        generic_loaders[0]["image"] = media_name
+        return updated
+    if generic_loaders:
+        raise ValueError(
+            "ComfyUI workflow has multiple image loaders but no first-frame input; continuity cannot be bound safely."
+        )
+    raise ValueError("ComfyUI workflow does not expose a compatible first-frame input.")
 
 
 def _upload_input(base_url: str, path: Path) -> str:
@@ -139,17 +197,47 @@ def _upload_input(base_url: str, path: Path) -> str:
 
 def _patch_media(workflow: dict, media_name: str, media_kind: str) -> dict:
     updated = copy.deepcopy(workflow)
+    if media_kind == "mask":
+        generic_image_loaders = []
+        changed = False
+        for node in updated.values():
+            if not isinstance(node, dict) or not isinstance(node.get("inputs"), dict):
+                continue
+            class_type = str(node.get("class_type", "")).casefold()
+            inputs = node["inputs"]
+            mask_keys = [key for key, value in inputs.items()
+                         if "mask" in str(key).casefold() and isinstance(value, (str, type(None)))]
+            if mask_keys:
+                for key in mask_keys:
+                    inputs[key] = media_name
+                changed = True
+            elif "loadimagemask" in class_type and "image" in inputs \
+                    and isinstance(inputs.get("image"), (str, type(None))):
+                inputs["image"] = media_name
+                changed = True
+            elif "loadimage" in class_type and "image" in inputs \
+                    and isinstance(inputs.get("image"), (str, type(None))):
+                generic_image_loaders.append(inputs)
+        if changed:
+            return updated
+        if len(generic_image_loaders) == 1:
+            generic_image_loaders[0]["image"] = media_name
+            return updated
+        if generic_image_loaders:
+            raise ValueError(
+                "ComfyUI workflow has multiple generic image loaders; add a mask-specific input to avoid "
+                "overwriting the source image."
+            )
+        raise ValueError("ComfyUI workflow has no recognized mask loader input.")
     allowed = {
         "image": ("loadimage", "loadimagemask", "image"),
         "video": ("loadvideo", "videopath", "video"),
         "audio": ("loadaudio", "audiopath", "audio"),
-        "mask": ("loadimage", "loadimagemask", "mask"),
     }[media_kind]
     fallback_key = {
         "image": "image",
         "video": "video",
         "audio": "audio",
-        "mask": "image",
     }[media_kind]
     changed = False
     for node in updated.values():
@@ -210,7 +298,8 @@ def _download_output(base_url: str, item: dict) -> bytes:
 
 def generate_surgical_edit(base_url: str, preset: str, workflow_path: Path, source_image: Path,
                            prompt: str, out_path: Path, should_cancel=None,
-                           allow_remote: bool = False) -> Path:
+                           allow_remote: bool = False,
+                           mask_image: Optional[Path] = None) -> Path:
     if PRESETS.get(preset, {}).get("kind") != "image_edit":
         raise ValueError("Select a FLUX Kontext or Qwen-Image-Edit profile for surgical image edits.")
     out_path = Path(out_path)
@@ -219,6 +308,11 @@ def generate_surgical_edit(base_url: str, preset: str, workflow_path: Path, sour
     base_url = validate_endpoint(base_url, allow_remote)
     workflow = _replace_prompt(load_profile(preset, workflow_path), prompt.strip())
     workflow = _patch_media(workflow, _upload_input(base_url, source_image), "image")
+    if mask_image is not None:
+        mask_image = Path(mask_image)
+        if not mask_image.is_file():
+            raise FileNotFoundError(f"Keyframe region mask is missing: {mask_image}")
+        workflow = _patch_media(workflow, _upload_input(base_url, mask_image), "mask")
     item, _ = _first_output(base_url, workflow, ("images",), should_cancel=should_cancel)
     data = _download_output(base_url, item)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -306,6 +400,215 @@ def generate_lipsync(base_url: str, preset: str, workflow_path: Path, source_vid
     out_path.unlink(missing_ok=True)
     temporary.replace(out_path)
     return out_path
+
+
+def _patch_identity_reference(workflow: dict, media_name: str) -> dict:
+    updated = copy.deepcopy(workflow)
+    explicit = []
+    generic_loaders = []
+    for node in updated.values():
+        if not isinstance(node, dict) or not isinstance(node.get("inputs"), dict):
+            continue
+        inputs = node["inputs"]
+        class_type = str(node.get("class_type", "")).casefold()
+        for key, value in inputs.items():
+            token = str(key).casefold()
+            if isinstance(value, (str, type(None))) and any(
+                marker in token for marker in ("reference_image", "face_image", "faceid_image",
+                                               "pulid_image", "ipadapter_image", "identity_image")
+            ):
+                explicit.append((inputs, key))
+        if "loadimage" in class_type and isinstance(inputs.get("image"), (str, type(None))):
+            generic_loaders.append(inputs)
+    if explicit:
+        for inputs, key in explicit:
+            inputs[key] = media_name
+        return updated
+    if len(generic_loaders) == 1:
+        generic_loaders[0]["image"] = media_name
+        return updated
+    if generic_loaders:
+        raise ValueError("Identity workflow has multiple image loaders but no identity-reference input.")
+    raise ValueError("Identity workflow does not expose a compatible character-reference image input.")
+
+
+def generate_identity_image(base_url: str, preset: str, workflow_path: Path, reference_image: Path,
+                            prompt: str, out_path: Path, should_cancel=None,
+                            allow_remote: bool = False) -> Path:
+    """Run an explicitly selected character-identity workflow against a local/approved ComfyUI."""
+    if PRESETS.get(preset, {}).get("kind") != "image":
+        raise ValueError("Select an identity or image-generation preset.")
+    base_url = validate_endpoint(base_url, allow_remote)
+    out_path = Path(out_path)
+    workflow = _replace_prompt(load_profile(preset, workflow_path), prompt.strip())
+    workflow = _patch_identity_reference(
+        workflow, _upload_input(base_url, Path(reference_image)),
+    )
+    item, _ = _first_output(base_url, workflow, ("images",), should_cancel=should_cancel)
+    data = _download_output(base_url, item)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = out_path.with_name(out_path.stem + ".part" + out_path.suffix)
+    temporary.write_bytes(data)
+    try:
+        with Image.open(temporary) as image:
+            image.verify()
+    except (OSError, ValueError) as exc:
+        temporary.unlink(missing_ok=True)
+        raise RuntimeError("ComfyUI identity workflow returned an invalid image.") from exc
+    temporary.replace(out_path)
+    return out_path
+
+
+def discover_preset_capabilities(base_url: str, workflow_path: Optional[Path] = None,
+                                 preset: Optional[str] = None,
+                                 allow_remote: bool = False, timeout: float = 30) -> dict:
+    """Compare installed ComfyUI nodes and an exported workflow to the named preset requirements."""
+    base_url = validate_endpoint(base_url, allow_remote)
+    response = http.request(
+        "comfyui", "GET", base_url + "/object_info",
+        timeout=max(1.0, min(30.0, float(timeout))), retries=0 if timeout <= 5 else 1,
+    )
+    try:
+        object_info = response.json()
+    except (ValueError, AttributeError) as exc:
+        raise RuntimeError("ComfyUI capability response was not valid JSON.") from exc
+    if not isinstance(object_info, dict):
+        raise RuntimeError("ComfyUI capability response had an unexpected shape.")
+    if preset is not None and preset not in PRESETS:
+        raise ValueError(f"Unknown ComfyUI preset: {preset}")
+    selected = {preset: PRESETS[preset]} if preset else PRESETS
+    report = {}
+    workflow = None
+    if workflow_path:
+        workflow = video.import_comfy_workflow(Path(workflow_path))
+    for key, definition in selected.items():
+        required_nodes = list(definition.get("required_nodes") or [])
+        workflow_nodes = {
+            str(node.get("class_type", "")) for node in (workflow or {}).values()
+            if isinstance(node, dict) and node.get("class_type")
+        }
+        missing_nodes = [name for name in required_nodes if name not in object_info]
+        missing_workflow_nodes = (
+            [name for name in required_nodes if name not in workflow_nodes]
+            if workflow is not None else []
+        )
+        if workflow is not None and not required_nodes and definition.get("workflow_required"):
+            missing_workflow_nodes.append("Preset does not declare node requirements; compatibility is unknown")
+        stale_models = []
+        if workflow is not None:
+            for node_id, node in workflow.items():
+                if not isinstance(node, dict):
+                    continue
+                class_type = str(node.get("class_type", ""))
+                node_info = object_info.get(class_type) or {}
+                input_schemas = (node_info.get("input") or {}) if isinstance(node_info, dict) else {}
+                for group in ("required", "optional"):
+                    for input_name, schema in (input_schemas.get(group) or {}).items():
+                        if not isinstance(schema, (list, tuple)) or not schema:
+                            continue
+                        choices = schema[0]
+                        selected_value = (node.get("inputs") or {}).get(input_name)
+                        if (isinstance(choices, (list, tuple)) and choices
+                                and isinstance(selected_value, str) and selected_value not in choices):
+                            stale_models.append(
+                                f"{node_id}.{input_name}: {selected_value} is not in the active server's choices"
+                            )
+        runnable = bool(
+            workflow is not None and not missing_nodes and not missing_workflow_nodes and not stale_models
+            and (bool(required_nodes) or not definition.get("workflow_required"))
+        )
+        report[key] = {
+            "label": definition.get("label", key),
+            "kind": definition.get("kind", ""),
+            "runnable": runnable,
+            "workflow_loaded": workflow is not None,
+            "missing_nodes": missing_nodes,
+            "missing_workflow_nodes": missing_workflow_nodes,
+            "stale_models": stale_models,
+            "model_requirements": list(definition.get("model_requirements") or []),
+            "model_weights_verified": False,
+        }
+    return report
+
+
+def validate_quick_tunnel_url(url: str, allow_remote: bool = False) -> str:
+    """Accept only HTTPS Cloudflare Quick Tunnel URLs, still subject to the remote opt-in."""
+    validated = validate_endpoint(url, allow_remote)
+    parsed = urlparse(validated)
+    hostname = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not hostname.endswith(".trycloudflare.com"):
+        raise ValueError("Enter an HTTPS Cloudflare Quick Tunnel URL ending in .trycloudflare.com.")
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        raise ValueError("Enter the tunnel's base URL without a path, query, or fragment.")
+    return validated
+
+
+def cloud_gpu_worker_notebook() -> dict:
+    """Return a self-contained Kaggle/Colab notebook; model downloads remain user-controlled."""
+    return {
+        "cells": [
+            {
+                "cell_type": "markdown", "metadata": {},
+                "source": [
+                    "# TubeForge $0 ComfyUI GPU Worker\n",
+                    "Run this notebook yourself in Kaggle (which may offer up to 30 GPU hours/week on dual T4s, "
+                    "subject to current eligibility and availability) or Google Colab (T4 availability is not "
+                    "guaranteed). This boots ComfyUI and a Cloudflare "
+                    "Quick Tunnel. It does **not** download checkpoints or install custom model weights. "
+                    "Add only models you are licensed to use, and stop the notebook when finished. "
+                    "Anyone who learns the temporary tunnel URL may access the exposed ComfyUI API while it runs; "
+                    "do not send sensitive media and disable Remote ComfyUI when done. "
+                    "Cloud provider quotas, eligibility, and terms can change; TubeForge does not guarantee "
+                    "availability or cost."
+                ],
+            },
+            {
+                "cell_type": "code", "execution_count": None, "metadata": {},
+                "outputs": [],
+                "source": [
+                    "import os, subprocess, sys, time, urllib.request\n",
+                    "COMFY_DIR = '/content/ComfyUI' if os.path.isdir('/content') else '/kaggle/working/ComfyUI'\n",
+                    "if not os.path.isdir(COMFY_DIR):\n",
+                    "    subprocess.run(['git', 'clone', '--depth', '1', 'https://github.com/comfyanonymous/ComfyUI.git', COMFY_DIR], check=True)\n",
+                    "subprocess.run([sys.executable, '-m', 'pip', 'install', '-r', os.path.join(COMFY_DIR, 'requirements.txt')], check=True)\n",
+                    "print('ComfyUI installed. Add model files through your own licensed Kaggle dataset / Drive mount; no weights were downloaded.')\n",
+                ],
+            },
+            {
+                "cell_type": "code", "execution_count": None, "metadata": {},
+                "outputs": [],
+                "source": [
+                    "import os, pathlib, subprocess, time, urllib.request\n",
+                    "system = os.uname().machine if hasattr(os, 'uname') else 'x86_64'\n",
+                    "asset = 'cloudflared-linux-arm64' if system in ('aarch64', 'arm64') else 'cloudflared-linux-amd64'\n",
+                    "cloudflared = '/tmp/cloudflared'\n",
+                    "urllib.request.urlretrieve('https://github.com/cloudflare/cloudflared/releases/latest/download/' + asset, cloudflared)\n",
+                    "os.chmod(cloudflared, 0o755)\n",
+                    "comfy = subprocess.Popen([sys.executable, os.path.join(COMFY_DIR, 'main.py'), '--listen', '0.0.0.0', '--port', '8188'], cwd=COMFY_DIR)\n",
+                    "for _ in range(90):\n",
+                    "    try:\n",
+                    "        urllib.request.urlopen('http://127.0.0.1:8188/system_stats', timeout=2).read(); break\n",
+                    "    except Exception: time.sleep(2)\n",
+                    "else: raise RuntimeError('ComfyUI did not start; inspect notebook logs.')\n",
+                    "tunnel = subprocess.Popen([cloudflared, 'tunnel', '--url', 'http://127.0.0.1:8188'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)\n",
+                    "import re, threading\n",
+                    "def show_tunnel():\n",
+                    "    for line in tunnel.stdout:\n",
+                    "        print(line, end='')\n",
+                    "        match = re.search(r'https://[a-z0-9-]+\\.trycloudflare\\.com', line)\n",
+                    "        if match: print('Copy this HTTPS URL into TubeForge only after enabling Remote ComfyUI: ' + match.group(0))\n",
+                    "threading.Thread(target=show_tunnel, daemon=True).start()\n",
+                    "print('Worker running. Keep this notebook session open and stop it when done.')\n",
+                ],
+            },
+        ],
+        "metadata": {
+            "kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
+            "language_info": {"name": "python", "version": "3"},
+        },
+        "nbformat": 4,
+        "nbformat_minor": 5,
+    }
 
 
 def preset_labels(kind: Optional[str] = None) -> Dict[str, str]:

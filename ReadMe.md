@@ -188,6 +188,17 @@ Unsupported reference types or generation modes are rejected with an explanation
 5. Google Flow remains manual: export/copy the scene pack, generate in Flow yourself, then upload the resulting
    MP4 in the Hero Clips Drawer. TubeForge does not scrape or automate the consumer interface.
 
+The Story page can create a three-angle character turnaround from an existing reference and an exported
+identity-conditioned ComfyUI workflow. Review the sheet and explicitly approve it before it replaces the master
+reference. Providers automatically inspect loopback ComfyUI `/object_info` capability on page load (cached briefly);
+remote inspection remains opt-in. Model weight presence is not inferred from a preset name. The local InsightFace
+QA gate is opt-in, requires Buffalo_L weights already installed, and never downloads them.
+
+Providers can download a Kaggle/Colab notebook that installs ComfyUI and starts a Cloudflare Quick Tunnel without
+fetching model weights. A Quick Tunnel URL is reachable by anyone who learns it while the notebook is running; do
+not send sensitive media to it, enable Remote ComfyUI only deliberately, and stop the notebook when finished.
+Cloud GPU quotas and availability change, and the "$0" label is not a cost guarantee.
+
 Each generated or imported clip is saved as a distinct candidate/version with provider, model/profile, prompt,
 references, seed, parameters, estimate, usage, and timestamp. Preview candidates, compare them, approve one as the
 scene's timeline clip, keep other approved alternatives, or restore a prior version. Failed generation leaves the
@@ -218,7 +229,8 @@ actually returns them; the normal export includes real narration and music/SFX s
 
 Render & Export ranks word-aligned 30–55 second AutoClip windows with a heuristic score, then exports selected
 clips as subject-aware 1080×1920 videos with one of five kinetic caption presets. Face tracking uses OpenCV Haar
-when available and spectral saliency otherwise; the score is a ranking aid, not a view/virality guarantee.
+or YuNet when available, with spectral saliency as a fallback; the score is a ranking aid, not a view/virality
+guarantee.
 Alignment-derived chapters, a pinned-comment template, SEO description, tags, and three hook-copy thumbnail PNGs
 are included in the export package. A non-blocking readiness panel checks project settings/assets; it is not a
 YouTube Partner Program approval or monetization guarantee.
@@ -302,7 +314,9 @@ listed languages can use a local Qwen3-TTS bridge. Edge is draft-only and requir
 Chatterbox requires both the project's local reference WAV and the Audio-page permission checkbox. The optional
 loopback-only REST bridges are selected with `QWEN3_TTS_URL`, `DIA_TTS_URL`, or `CHATTERBOX_URL`; local music and
 foley bridges use `ACESTEP_URL` and `MMAUDIO_URL`. Each bridge must provide its own compatible `/generate` endpoint;
-no model weights or hosted-service keys are bundled.
+no model weights or hosted-service keys are bundled. Optional synchronized Foley sends the scene clip and prompt to
+the loopback-only MMAudio bridge; manually generated stems are mixed beneath dialogue/music on the next render.
+Batch generation is off by default.
 
 ### Localize a finished project
 
@@ -370,6 +384,10 @@ otherwise noted.
   target, or enter a custom duration. Set 1–50 scenes and a 2–30-second minimum scene duration.
 - Optionally provide a narration script, director notes, research notes, and links. Supplying a script asks the
   planner to preserve the wording while generating visual direction.
+- Choose `youtube_narrated` (the unchanged default workflow) or `cinema_screenplay` for Fountain-style scene
+  headings, action, character dialogue, subtext, and timed dramatic pauses. Screenplay beats can be split into
+  editable coverage shots; AI Director audits can suggest show-don't-tell alternatives, but require explicit
+  consent and per-action approval.
 - Import an article URL or paste article/transcript text to extract facts and statistics into Research Notes.
   Extraction is an AI-assisted research aid, not independent fact-checking; verify each statement and citation.
 - Choose visual style, output aspect ratio, narration language, default visual source, and Auto Cinematic Mode.
@@ -405,6 +423,9 @@ otherwise noted.
 - Each scene supports editable title, source, duration, narration, dialogue, image and negative prompts, stock
   keywords, motion direction, engine, camera, lighting, atmosphere, grade, animation, transition, music cue, SFX,
   ambience, overlay text, and a user-uploaded still or video.
+- Screenplay scenes also carry continuity mode, eyeline direction, and persistent world-state tags. The continuity
+  review flags likely 180-degree eyeline crossings; world-state details can be carried into downstream prompts and
+  explicitly cleared. These are directing aids, not automatic guarantees of visual continuity.
 - Supported visual sources include generated stills with local motion, AI stills, stock video, explicitly enabled
   hosted AI video, local/remote ComfyUI, a Google Flow prompt pack with manual clip import, and user-uploaded media.
 - Generate or refresh a scene image, make three image variations, lock/unlock a chosen variation, rewrite or
@@ -412,10 +433,15 @@ otherwise noted.
   inserting, or deleting them (at least one scene remains).
 - Auto-Choreograph assigns non-repeating camera presets to adjacent scenes. Bulk engine selection and retry-failed
   controls help with larger storyboards.
-- The Hero Clips Drawer provides clean prompts for hook/climax scenes, accepts externally created clips, and can
-  extract the final frame for continuity review. Imported clips are normalized during assembly.
+- The Hero Clips Drawer provides clean prompts for hook/climax scenes, accepts externally created clips, and offers
+  a trim-before-extend picker for reviewing frames from a clip's tail before locking a next-scene reference.
+  Ingredients Mixer selections combine character, environment, prop, and style references; the optional region-mask
+  editor saves a scene mask for compatible ComfyUI inpaint workflows. Imported clips are normalized during assembly.
 - Each scene's AI-video panel provides cinematic controls, reference inputs, provider-capability-aware modes,
   free/automatic/premium routing, cost/budget checks, background generation, and immutable candidate approval.
+- Scene tier suggestions distinguish hero action/dialogue, atmospheric establishing shots, and inserts/reactions.
+  Manual Google Flow packs include paired start/end keyframes and shot prompts where available; Flow remains a
+  manual workflow and is never driven or scraped by TubeForge.
 - Scene consistency is aided by repeated character descriptions, locked references, and deterministic seeds; image
   models can still vary faces, hands, props, and fine details between shots.
 - The **AI Film Director** drafts bounded, structured shot and production proposals from the story, adjacent scenes,
@@ -440,8 +466,12 @@ otherwise noted.
   frames, and large brightness changes, then caches the report until its media inputs change. These low-confidence
   heuristics can flag intentional static shots, soft focus, or cuts; they are a warning tool, not semantic analysis,
   face recognition, or a guarantee of visual quality.
-- Set channel watermark/position, global grade and atmosphere, camera intensity, grain, bloom, vignette, depth of
-  field, halation, chromatic aberration, sharpening, letterbox, title card, film gate weave, and camera resampling.
+- Set cross-shot CIE Lab matching strength, channel watermark/position, global grade and atmosphere, camera intensity,
+  luminance-mapped grain, red-orange halation, bloom, vignette, depth of field, chromatic aberration, sharpening,
+  letterbox, title card, film gate weave, and camera resampling.
+- Optional neural finishing uses locally installed RIFE/Real-ESRGAN NCNN/Vulkan tools and CodeFormer when explicitly
+  configured; interpolation, upscaling, motion blur, and restoration degrade to standard rendering when tools are
+  unavailable. No optional binaries or model weights are silently downloaded.
 - Choose burned-in subtitle style, caption word grouping, per-scene or global transitions, and optional kinetic
   word-highlight captions with one of five caption presets and a custom highlight color.
 - The renderer supports landscape, vertical, square, ultra-wide, and portrait-feed aspect ratios; 720p, 1080p,
@@ -476,6 +506,9 @@ otherwise noted.
   blocks for you.
 - Generate and preview a local mood-based score, vary its deterministic seed, or upload licensed MP3/WAV/M4A/OGG
   music. Set voice/music/effects levels, music ducking, loudness target, and toggles for generated ambience and SFX.
+- Set per-scene J-cut audio lead-in, L-cut tail, stereo pan, room-tone level, and acoustic-space reverb. The audio
+  renderer supports split edits, frequency-aware music ducking, and final EBU R128 mastering. Procedural impulse
+  responses are cached locally; unsupported FFmpeg filters use safe fallbacks.
 - Score moods are epic, dark, uplifting, mysterious, emotional, tense, ambient, or none. Scene ambience choices are
   rain, wind, ocean, city, fire, forest, space, crowd, storm, or none; sound effects are whoosh, impact, riser,
   boom, shimmer, heartbeat, or none. Scene music cues can be calm, build, tension, climax, resolve, silence, or
@@ -509,6 +542,11 @@ otherwise noted.
   estimate, Pexels quotas, and tracked OpenRouter spend where available.
 - Run the LLM router test, OpenRouter credit check, ComfyUI connection check, local-engine check, or minimal-quota
   live key check. A live check makes real requests and can consume quota; it never prints raw keys.
+- Inspect local ComfyUI custom-node/model-choice compatibility, download the manual cloud-worker notebook, and
+  review RIFE, Real-ESRGAN, and CodeFormer availability. Optional neural tools and their weights are never downloaded.
+- Optional face-identity QA can compare scene faces against Character Bible references and retry image generation
+  with deterministic seeds up to the configured limit. An opt-in Vision Critic can use a configured local Ollama
+  model; neither check silently downloads InsightFace or VLM weights.
 - Upload a Google OAuth client file, verify the connected channel read-only, and authorize private-draft upload.
   Uploads are resumable and private. An optional playlist title creates a private playlist and adds the uploaded
   draft to it. TubeForge does not automatically make uploads public.
@@ -534,6 +572,9 @@ Set only the providers you intend to use. Optional keys are not required to run 
 | `SARVAM_API_KEY` | Sarvam Bulbul narration | Optional Hindi/Hinglish and supported Indian-English voices. |
 | `COMFYUI_URL` | ComfyUI endpoint | Defaults to `http://127.0.0.1:8188` when unset. |
 | `COMFYUI_WORKFLOW_JSON` | ComfyUI API workflow | Path to an exported API workflow JSON file. |
+| `MMAUDIO_URL` | Optional local synced Foley | Must be loopback; the configured bridge must accept prompt, seed, duration, and optional base64 scene video. |
+| `OLLAMA_URL` | Optional local Vision Critic | Must be loopback and expose installed models; TubeForge does not pull models. |
+| `CODEFORMER_EXECUTABLE`, `CODEFORMER_WEIGHTS` | Optional local face restoration | Both must point to user-installed files; no weights are downloaded. |
 | `YOUTUBE_CLIENT_SECRET` | Google OAuth client file | Optional path; otherwise the app uses its local YouTube cache directory. |
 
 For local development, create a `.env` file in the repository root with `NAME=value` lines. Keep secrets out of

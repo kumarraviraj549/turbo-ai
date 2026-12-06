@@ -1,10 +1,127 @@
 """Local, provider-free checks for scene-image resolution, blur, duplicates, and character references."""
+import importlib.util
+import threading
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from PIL import Image, ImageFilter, ImageStat
 import cv2
 import numpy as np
+import requests
+
+_FACE_MODEL_LOCK = threading.RLock()
+_FACE_MODEL = None
+
+
+def face_identity_status(enabled: bool = True) -> dict:
+    """Report local InsightFace/model availability without fetching model weights."""
+    if not enabled:
+        return {"state": "Disabled", "available": False, "detail": "Enable local face identity QA to use it."}
+    if importlib.util.find_spec("insightface") is None:
+        return {"state": "Not Installed", "available": False, "detail": "Install InsightFace manually to enable it."}
+    model_dir = Path.home() / ".insightface" / "models" / "buffalo_l"
+    local_models = list(model_dir.glob("*.onnx")) if model_dir.is_dir() else []
+    if len(local_models) < 2:
+        return {
+            "state": "Models Not Installed", "available": False,
+            "detail": "Buffalo_L weights are not present locally; TubeForge will not download them.",
+        }
+    return {"state": "Ready", "available": True, "detail": f"Using {len(local_models)} local Buffalo_L model files."}
+
+
+def _face_analyzer():
+    global _FACE_MODEL
+    status = face_identity_status()
+    if not status["available"]:
+        return None
+    with _FACE_MODEL_LOCK:
+        if _FACE_MODEL is None:
+            from insightface.app import FaceAnalysis
+            root = Path.home() / ".insightface"
+            _FACE_MODEL = FaceAnalysis(
+                name="buffalo_l", root=str(root),
+                allowed_modules=["detection", "recognition"],
+                providers=["CPUExecutionProvider"],
+            )
+            _FACE_MODEL.prepare(ctx_id=-1, det_size=(640, 640))
+        return _FACE_MODEL
+
+
+def _face_embeddings(image_path: Path, analyzer) -> List[np.ndarray]:
+    frame = cv2.imread(str(image_path))
+    if frame is None:
+        return []
+    found = []
+    for face in analyzer.get(frame):
+        embedding = getattr(face, "normed_embedding", None)
+        if embedding is None:
+            embedding = getattr(face, "embedding", None)
+        if embedding is None:
+            continue
+        vector = np.asarray(embedding, dtype=np.float32).reshape(-1)
+        norm = float(np.linalg.norm(vector))
+        if vector.size and norm > 1e-8 and np.all(np.isfinite(vector)):
+            found.append(vector / norm)
+    return found
+
+
+def verify_face_identity(
+    image_path: Path,
+    character_references: Dict[str, Sequence[Path]],
+    min_similarity: float = 0.45,
+    analyzer=None,
+) -> dict:
+    """Compare detected scene faces to each assigned character's local reference embeddings."""
+    status = face_identity_status()
+    if not status["available"] and analyzer is None:
+        return {"status": status["state"].casefold().replace(" ", "_"), "checked": False,
+                "detail": status["detail"], "characters": []}
+    try:
+        analyzer = analyzer or _face_analyzer()
+    except (ImportError, OSError, RuntimeError, ValueError, cv2.error) as exc:
+        return {"status": "not_available", "checked": False,
+                "detail": f"Local face analyzer could not start: {exc}", "characters": []}
+    if analyzer is None:
+        return {"status": "not_available", "checked": False, "detail": "Face analyzer is unavailable.",
+                "characters": []}
+    try:
+        scene_faces = _face_embeddings(Path(image_path), analyzer)
+    except (OSError, RuntimeError, ValueError, cv2.error) as exc:
+        return {"status": "not_available", "checked": False,
+                "detail": f"Local face analysis failed: {exc}", "characters": []}
+    if not scene_faces:
+        return {"status": "no_scene_faces", "checked": True, "detail": "No face was detected in the generated image.",
+                "characters": []}
+    threshold = float(np.clip(min_similarity, 0.0, 1.0))
+    rows = []
+    for name, paths in character_references.items():
+        references = []
+        for path in paths:
+            reference_path = Path(path)
+            if reference_path.is_file():
+                try:
+                    references.extend(_face_embeddings(reference_path, analyzer))
+                except (OSError, RuntimeError, ValueError):
+                    continue
+        if not references:
+            rows.append({"character": name, "status": "no_reference_face", "similarity": None,
+                         "passed": None})
+            continue
+        score = max(float(np.dot(scene_face, reference))
+                    for scene_face in scene_faces for reference in references)
+        rows.append({
+            "character": name, "status": "passed" if score >= threshold else "drift",
+            "similarity": round(score, 4), "threshold": threshold, "passed": score >= threshold,
+        })
+    checked = [row for row in rows if row["passed"] is not None]
+    if not checked:
+        result_status = "no_reference_faces"
+    else:
+        result_status = "passed" if all(row["passed"] for row in checked) else "drift"
+    return {
+        "status": result_status, "checked": bool(checked), "threshold": threshold,
+        "scene_face_count": len(scene_faces), "characters": rows,
+    }
 
 
 def _dhash(path: Path) -> int:
@@ -19,7 +136,9 @@ def _dhash(path: Path) -> int:
 
 def inspect_project(
     plan, scene_states: Dict, character_refs: Dict, target_size: Tuple[int, int],
-    include_video: bool = False,
+    include_video: bool = False, enable_face_identity: bool = False,
+    min_face_similarity: float = 0.45, enable_vision_critic: bool = False,
+    vision_model: str = "",
 ) -> Dict:
     """Returns actionable warnings without uploading images or blocking the render."""
     issues: List[str] = []
@@ -59,14 +178,55 @@ def inspect_project(
     for scene in plan.scenes:
         for name in scene.characters:
             appearances[name.casefold()] = appearances.get(name.casefold(), 0) + 1
-    refs = {str(name).casefold(): path for name, path in character_refs.items() if path and Path(path).is_file()}
+    refs = {str(name).casefold(): path for name, path in character_refs.items()
+            if path and Path(path).is_file()}
+    identity_status = face_identity_status(enable_face_identity)
+    identity_checks = []
+    vision_checks = []
     for scene in plan.scenes:
         for name in scene.characters:
             key = name.casefold()
-            if appearances.get(key, 0) > 1 and key not in refs:
+            if appearances.get(key, 0) > 1 and key not in {item.casefold() for item in refs}:
                 issues.append(f"Character {name} appears in multiple scenes without a reference image; "
                               "visual consistency may drift.")
                 appearances[key] = 0
+        state = scene_states.get(scene.id) or {}
+        raw_path = state.get("locked_image") or state.get("image")
+        if not raw_path or not Path(raw_path).is_file():
+            continue
+        assigned_refs = {
+            name: [Path(refs[name.casefold()])] for name in scene.characters
+            if name.casefold() in {item.casefold() for item in refs}
+        }
+        if enable_face_identity:
+            identity = verify_face_identity(
+                Path(raw_path), assigned_refs, min_similarity=min_face_similarity,
+            )
+            identity_checks.append({"scene_id": scene.id, "scene": scene.title, **identity})
+            for row in identity.get("characters", []):
+                if row.get("similarity") is not None:
+                    issues.append(
+                        f"Scene {scene.title}: {row['character']} face similarity "
+                        f"{row['similarity']:.3f} (minimum {row['threshold']:.2f})."
+                    ) if not row.get("passed") else None
+        if enable_vision_critic:
+            try:
+                from . import local_ai
+                critique = local_ai.ollama_vision_critic(
+                    Path(raw_path), vision_model,
+                    "Review this film frame for visible hand deformation, wrong character count, "
+                    "and mismatch with the scene environment. Return JSON with keys "
+                    "deformed_hands (boolean), wrong_character_count (boolean), "
+                    "environment_mismatch (boolean), notes (string), confidence (0 to 1).",
+                )
+                vision_checks.append({"scene_id": scene.id, "scene": scene.title, **critique})
+                for issue in critique.get("issues", []):
+                    issues.append(f"Scene {scene.title}: vision critic: {issue}")
+            except (OSError, RuntimeError, TypeError, ValueError, requests.RequestException) as exc:
+                vision_checks.append({
+                    "scene_id": scene.id, "scene": scene.title,
+                    "status": "unavailable", "detail": str(exc),
+                })
 
     expected_stills = sum(scene.source in ("original_motion", "ai_image") for scene in plan.scenes)
     if len(checked) < expected_stills:
@@ -97,6 +257,15 @@ def inspect_project(
         "status": "review" if issues or not checked else "passed",
         "checked_scenes": len(checked), "scenes": checked,
         "video_checks": video_checks, "issues": issues,
+        "face_identity": {
+            **identity_status, "threshold": float(np.clip(min_face_similarity, -1.0, 1.0)),
+            "scenes": identity_checks,
+        },
+        "vision_critic": {
+            "state": "Enabled" if enable_vision_critic else "Disabled",
+            "model": vision_model if enable_vision_critic else "",
+            "scenes": vision_checks,
+        },
         "confidence": 0.55,
         "scope": "local image heuristics; not semantic or face-recognition analysis",
     }

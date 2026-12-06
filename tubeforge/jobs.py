@@ -24,10 +24,13 @@ import urllib.parse
 import urllib.request
 import uuid
 import zipfile
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import advanced_features, ai_music_director, alignment, audio, cache, cinema, comfyui_bridge, export_presets, images, otio_export, planner, procedural, quality, render, timeline_qa, tts, video, video_generation
+from PIL import Image, ImageFilter, ImageStat
+
+from . import advanced_features, ai_music_director, alignment, audio, cache, cinema, comfyui_bridge, config, export_presets, filmmaking, images, otio_export, planner, procedural, quality, render, timeline_qa, tts, video, video_generation
 from .config import STUDIO_ROOT
 from workers import blender_worker, manim_worker
 
@@ -35,6 +38,7 @@ LEAD_IN = 0.35
 TAIL = 0.45
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
+    "production_mode": "youtube_narrated",
     "style": "Hollywood Blockbuster", "aspect": "16:9 Landscape (YouTube)", "resolution": "1080p Full HD",
     "fps": 30, "format": "MP4 (H.264)", "quality": "High", "scene_count": 8, "scene_duration": 6.0,
     "language": "English", "tone": "", "audience": "",
@@ -78,11 +82,18 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "soundtrack_tempo": 82, "music_uniqueness_threshold": 0.82,
     "comfyui_remote": False, "frame_interpolation": "none", "upscale_stills": False,
     "vulkan_upscale": False,
+    "neural_motion_blur": False, "codeformer_restoration": False,
+    "codeformer_fidelity": 0.65,
+    "face_identity_qa": False, "min_face_similarity": 0.45, "max_identity_retries": 2,
+    "vision_critic_qa": False, "ollama_vision_model": "",
+    "auto_synced_foley": False,
+    "comfyui_image_preset": "pulid_flux_identity", "comfyui_image_workflow_json": "",
     "export_encoder": "auto", "export_bitrate_mbps": 0, "export_passes": 1,
     "export_master": "none", "export_rec709": True, "keyframe_interval": 2,
     "pronunciation_dictionary": {}, "pause_emphasis": {}, "enable_dubbing": False,
     "strict_loudness_gate": True,
     "local_music_generator": "none", "chapter_music_moods": {}, "beat_sync_cuts": False,
+    "color_match_strength": 0.45, "film_emulation": True,
     "local_foley": False, "local_voice_reference_path": "", "local_voice_clone_consent": False,
     "auto_trim_silence": False, "lut_path": "", "lut_strength": 1.0,
     "fact_check_mode": "acknowledge", "unsupported_claim_policy": "acknowledge",
@@ -527,6 +538,193 @@ def extract_hero_last_frame(clip: Path, output: Path) -> Path:
     if result.returncode or not output.is_file() or output.stat().st_size == 0:
         raise RuntimeError(f"Could not extract Hero clip final frame: {result.stderr[-300:]}")
     return output
+
+
+def frame_candidate_timestamps(duration: float, fps: float, last_seconds: float = 2.0,
+                               stride_frames: int = 5) -> List[float]:
+    """Return deterministic candidate timestamps across the final seconds of a clip."""
+    duration, fps = float(duration), float(fps)
+    if not math.isfinite(duration) or not math.isfinite(fps) or duration <= 0 or fps <= 0:
+        raise ValueError("Clip duration and frame rate must be positive finite values.")
+    start = max(0.0, duration - max(0.1, float(last_seconds)))
+    end = max(start, duration - 1.0 / fps)
+    step = max(1, int(stride_frames)) / fps
+    timestamps = []
+    current = start
+    while current <= end + 1e-9:
+        timestamps.append(round(current, 6))
+        current += step
+    if not timestamps:
+        timestamps = [round(start, 6)]
+    return timestamps
+
+
+def extract_frame_candidates(clip: Path, output_dir: Path, last_seconds: float = 2.0,
+                             stride_frames: int = 5) -> List[dict]:
+    """Extract selectable stills from the tail of a clip and score edge sharpness."""
+    clip, output_dir = Path(clip), Path(output_dir)
+    if not clip.is_file():
+        raise FileNotFoundError(f"Hero clip not found: {clip}")
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+         "stream=r_frame_rate:format=duration", "-of", "json", str(clip)],
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    if probe.returncode:
+        raise RuntimeError(f"Could not inspect Hero clip: {probe.stderr[-300:]}")
+    try:
+        metadata = json.loads(probe.stdout)
+        duration = float(metadata["format"]["duration"])
+        rate = str(metadata["streams"][0]["r_frame_rate"])
+        fps = float(Fraction(rate))
+    except (KeyError, IndexError, TypeError, ValueError, ZeroDivisionError) as exc:
+        raise RuntimeError("Hero clip has no readable duration or video frame rate.") from exc
+    output_dir.mkdir(parents=True, exist_ok=True)
+    candidates = []
+    for timestamp in frame_candidate_timestamps(duration, fps, last_seconds, stride_frames):
+        target = output_dir / f"candidate_{int(round(timestamp * 1000)):08d}ms.png"
+        result = subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-ss", f"{timestamp:.6f}", "-i", str(clip),
+             "-frames:v", "1", "-update", "1", str(target)],
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        if result.returncode or not target.is_file() or target.stat().st_size == 0:
+            target.unlink(missing_ok=True)
+            raise RuntimeError(f"Could not extract frame at {timestamp:.3f}s: {result.stderr[-300:]}")
+        with Image.open(target) as image:
+            edges = image.convert("L").filter(ImageFilter.FIND_EDGES)
+            sharpness = float(ImageStat.Stat(edges).var[0])
+        candidates.append({
+            "path": str(target), "timestamp": timestamp, "sharpness": sharpness,
+            "fps": fps, "duration": duration,
+        })
+    return candidates
+
+
+def trim_video_before_extend(clip: Path, output: Path, timestamp: float, fps: float) -> Path:
+    """Write a trimmed derivative through the selected frame; the source clip is never modified."""
+    clip, output = Path(clip), Path(output)
+    if not clip.is_file():
+        raise FileNotFoundError(f"Hero clip not found: {clip}")
+    timestamp, fps = float(timestamp), float(fps)
+    if not math.isfinite(timestamp) or not math.isfinite(fps) or timestamp < 0 or fps <= 0:
+        raise ValueError("Selected frame time and frame rate are invalid.")
+    duration = timestamp + (1.0 / fps)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output.with_name(output.stem + ".part" + output.suffix)
+    result = subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-i", str(clip), "-t", f"{duration:.6f}",
+         "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast",
+         "-crf", "18", "-c:a", "aac", "-movflags", "+faststart", str(temporary)],
+        capture_output=True, text=True, timeout=600, check=False,
+    )
+    if result.returncode or not temporary.is_file() or temporary.stat().st_size == 0:
+        temporary.unlink(missing_ok=True)
+        raise RuntimeError(f"Could not create trimmed Hero clip: {result.stderr[-300:]}")
+    temporary.replace(output)
+    return output
+
+
+def generate_flow_end_keyframe(p: "Project", sc: planner.Scene, start_frame: Optional[Path] = None,
+                               log: Optional[Callable[[str], None]] = None) -> Path:
+    """Generate an ending still using only the image module's free-only provider route."""
+    if not sc.is_hero_scene:
+        raise ValueError("Paired Flow keyframes are available only for marked hero scenes.")
+    state = p.state(sc.id)
+    continuity_frame = Path(state.get("continuity_first_frame", ""))
+    start = Path(start_frame) if start_frame else (
+        continuity_frame if sc.continuity_mode == "extend" and continuity_frame.is_file()
+        else Path(state.get("locked_image") or state.get("image") or "")
+    )
+    if not start.is_file():
+        raise FileNotFoundError("Generate or select a start-frame still before exporting a Flow pack.")
+    plan = p.plan
+    index = next((i for i, scene in enumerate(plan.scenes) if scene.id == sc.id), 0) if plan else 0
+    state_prompt = filmmaking.world_state_prompt(plan, index) if plan else ""
+    end_description = sc.ending_frame or sc.action or sc.video_prompt or sc.title
+    prompt = (
+        f"Create the final keyframe of the same continuous cinematic shot. Preserve exact character identity, "
+        f"wardrobe, location, lighting, palette, lens and screen direction from the supplied start-frame reference. "
+        f"Ending composition and action: {end_description}. {state_prompt} No text or logos."
+    )
+    identity_refs = scene_character_references(p, sc) if p.settings.get("face_identity_qa", False) else {}
+    identity_fingerprint = (
+        (p.settings.get("min_face_similarity", 0.45), p.settings.get("max_identity_retries", 2),
+         {name: [_file_sig(str(path)) for path in paths] for name, paths in identity_refs.items()})
+        if identity_refs else None
+    )
+    seed_material = f"{sc.id}:{start}:{prompt}:{identity_fingerprint or ''}"
+    seed = int(hashlib.sha256(seed_material.encode("utf-8")).hexdigest()[:8], 16)
+    target = p.scene_dir(sc.id) / f"flow_end_{seed:08x}.jpg"
+    if not target.is_file():
+        width, height, _ = render_size(p.settings)
+        result = generate_identity_checked_keyframe(
+            p, sc, prompt, target, width, height, seed, [start], log=log, engine="auto",
+        )
+        state.update(flow_last_frame=str(target), flow_end_frame_engine=result.engine,
+                     flow_end_frame_model=result.model, flow_end_frame_warnings=result.warnings)
+    return target
+
+
+def export_flow_manual_pack(p: "Project", sc: planner.Scene, log=None) -> Path:
+    """Create a paired-keyframe manual Flow pack without automating the external service."""
+    state = p.state(sc.id)
+    reference_root = p.scene_dir(sc.id) / "video_references"
+    reference_files = [path for path in reference_root.iterdir() if path.is_file()] \
+        if reference_root.is_dir() else []
+    first_references = [path for path in reference_files if path.stem.endswith("_first")]
+    continuity_frame = Path(state.get("continuity_first_frame", ""))
+    start = max(first_references, key=lambda path: path.stat().st_mtime) if first_references else (
+        continuity_frame if sc.continuity_mode == "extend" and continuity_frame.is_file()
+        else Path(state.get("locked_image") or state.get("image") or "")
+    )
+    if not start.is_file():
+        start = p.scene_dir(sc.id) / "flow_start_keyframe.jpg"
+        seed = int(hashlib.sha256(f"{sc.id}:{build_image_prompt(p, sc)}".encode("utf-8")).hexdigest()[:8], 16)
+        width, height, _ = render_size(p.settings)
+        result = generate_identity_checked_keyframe(
+            p, sc, build_image_prompt(p, sc), start, width, height, seed,
+            scene_refs(p, sc), log=log or p.log, engine="auto",
+        )
+        state.update(image=str(start), flow_start_frame_engine=result.engine,
+                     flow_start_frame_model=result.model, flow_start_frame_warnings=result.warnings)
+    last_references = [path for path in reference_files if path.stem.endswith("_last")]
+    end = max(last_references, key=lambda path: path.stat().st_mtime) if last_references else (
+        Path(state["flow_last_frame"]) if state.get("flow_last_frame")
+        and Path(state["flow_last_frame"]).is_file()
+        else generate_flow_end_keyframe(p, sc, start, log=log or p.log)
+    )
+    plan = p.plan
+    index = next((i + 1 for i, item in enumerate(plan.scenes) if item.id == sc.id), 0) if plan else 0
+    bible = ensure_visual_bible(p)
+    references = filmmaking.scene_reference_paths(p, sc)
+    reference_groups = {
+        "characters": [str(path) for path in references.get("character", [])],
+        "environments": [str(path) for path in references.get("environment", [])],
+        "objects": [str(path) for path in references.get("object", [])],
+        "styles": [str(path) for path in references.get("style", [])],
+        "compositions": [],
+    }
+    for path in reference_files:
+        name = path.stem.casefold()
+        role = next((role for marker, role in (
+            ("_environment_", "environments"), ("_object_", "objects"),
+            ("_style_", "styles"), ("_composition_", "compositions"),
+            ("_character_", "characters"),
+        ) if marker in name), "")
+        if role and str(path) not in reference_groups[role]:
+            reference_groups[role].append(str(path))
+    pack_path = p.scene_dir(sc.id) / "flow_pack.json"
+    video.export_flow_pack(
+        sc, start, pack_path, plan=plan, visual_bible=bible,
+        references=reference_groups,
+        scene_index=index, aspect_ratio=str(p.settings.get("aspect", "16:9")),
+        last_frame=end,
+        world_state_tags=filmmaking.world_state_for_scene(plan, index - 1) if plan else [],
+    )
+    state["flow_pack"] = str(pack_path)
+    p.save()
+    return pack_path
 
 
 def save_project_channel_library(p: "Project") -> Path:
@@ -1001,6 +1199,12 @@ def build_image_prompt(p: Project, sc: planner.Scene) -> str:
     bible = ensure_visual_bible(p)
     if bible.get("approved") and bible.get("stylePrefix"):
         prompt = f"{bible['stylePrefix']}. {prompt}"
+    if plan:
+        index = next((i for i, scene in enumerate(plan.scenes) if scene.id == sc.id), 0)
+        state_prompt = filmmaking.world_state_prompt(plan, index)
+        if state_prompt:
+            prompt = f"{prompt}. {state_prompt}"
+    prompt = f"{prompt}. {filmmaking.continuity_prompt(sc)}"
     return prompt[:2000]
 
 
@@ -1031,13 +1235,158 @@ def scene_refs(p: Project, sc: planner.Scene) -> List[Path]:
             item = objects.get(name.casefold())
             if item:
                 refs.extend(Path(path) for path in item.reference_images if path and Path(path).is_file())
+        selected = p.state(sc.id).get("ingredients")
+        if isinstance(selected, dict):
+            selected_chars = {str(name).casefold() for name in selected.get("characters", [])}
+            selected_objects = {str(name).casefold() for name in selected.get("objects", [])}
+            allowed = set()
+            for name in sc.characters:
+                if name.casefold() in selected_chars:
+                    visual_character = next((item for item in bible.get("characters", [])
+                                             if str(item.get("name", "")).casefold() == name.casefold()), {})
+                    path = visual_character.get("referenceImagePath") or cref.get(name)
+                    if path and Path(path).is_file():
+                        allowed.add(Path(path))
+            if selected.get("environment"):
+                environment = next((item for item in plan.environments
+                                    if item.name.casefold() == sc.environment.casefold()), None)
+                if environment:
+                    allowed.update(Path(path) for path in environment.reference_images
+                                   if path and Path(path).is_file())
+            for name in sc.objects:
+                if name.casefold() in selected_objects:
+                    item = objects.get(name.casefold())
+                    if item:
+                        allowed.update(Path(path) for path in item.reference_images
+                                       if path and Path(path).is_file())
+            if selected.get("style"):
+                master = bible.get("masterReferencePath", "")
+                if master and Path(master).is_file():
+                    allowed.add(Path(master))
+            refs = [path for path in refs if path in allowed]
     return list(dict.fromkeys(refs))[:4]
+
+
+def scene_character_references(p: Project, sc: planner.Scene) -> Dict[str, List[Path]]:
+    """Return only the assigned characters' available Bible reference images."""
+    bible = ensure_visual_bible(p)
+    configured = p.settings.get("char_refs") or {}
+    output = {}
+    for name in sc.characters:
+        entry = next((item for item in bible.get("characters", [])
+                      if str(item.get("name", "")).casefold() == name.casefold()), {})
+        paths = []
+        for raw in (
+            entry.get("referenceImagePath"),
+            next((value for key, value in configured.items()
+                  if str(key).casefold() == name.casefold()), ""),
+        ):
+            if raw and Path(raw).is_file() and Path(raw) not in paths:
+                paths.append(Path(raw))
+        if paths:
+            output[name] = paths[:4]
+    return output
 
 
 def _negative(p: Project, sc: planner.Scene) -> str:
     bible = ensure_visual_bible(p)
     visual_negative = bible.get("globalNegativePrompt", "") if bible.get("approved") else ""
     return ", ".join(x for x in (sc.negative_prompt, p.settings.get("negative_global", ""), visual_negative) if x)
+
+
+def generate_scene_foley(p: Project, scene_id: str, log: Optional[Callable[[str], None]] = None) -> Path:
+    """Generate one clip-conditioned Foley stem using the configured loopback MMAudio bridge."""
+    plan = p.plan
+    scene = next((item for item in (plan.scenes if plan else []) if item.id == scene_id), None)
+    if scene is None:
+        raise ValueError(f"Unknown scene ID: {scene_id}")
+    state = p.state(scene_id)
+    clip = next(
+        (Path(raw) for raw in (
+            state.get("clip"), state.get("hero_clip"), scene.hero_clip, state.get("flow_manual_clip")
+        ) if raw and Path(raw).is_file()),
+        None,
+    )
+    if clip is None:
+        raise FileNotFoundError("Render this scene or attach a hero clip before generating synced Foley.")
+    prompt = " ".join(part for part in (
+        f"Action: {scene.action}." if scene.action else "",
+        f"Scene: {scene.video_prompt or scene.title}.",
+        f"Ambience: {scene.ambience}." if scene.ambience and scene.ambience != "none" else "",
+        f"Foley: {scene.sfx}." if scene.sfx and scene.sfx != "none" else "",
+        "Generate only synchronized environmental sound effects; no music or speech.",
+    ) if part)
+    scene_duration = float(scene.duration or p.settings["scene_duration"])
+    if not math.isfinite(scene_duration) or scene_duration <= 0:
+        raise ValueError(f"Scene {scene.title} has an invalid duration for synced Foley.")
+    if (scene.hero_clip and clip == Path(scene.hero_clip)
+            and not (state.get("clip") and Path(state["clip"]).is_file())):
+        clip = _render_hero_clip(p, scene, scene_duration) or clip
+    stem = audio.generate_mmaudio(
+        prompt, scene_duration,
+        p.scene_dir(scene_id) / "synced_foley.wav",
+        seed=int(state.get("seed") or (plan.scenes.index(scene) + 1)),
+        video_path=clip,
+    )
+    with p.lock:
+        state["synced_foley_path"] = str(stem)
+        state["synced_foley_source"] = str(clip)
+        state["synced_foley_source_sig"] = _file_sig(str(clip))
+        state["synced_foley_prompt"] = prompt
+    p.save()
+    if log:
+        log(f"🔊 Synced Foley generated for {scene.title} from {clip.name}.")
+    return stem
+
+
+def generate_character_turnaround(p: Project, character_name: str,
+                                  log: Optional[Callable[[str], None]] = None) -> Path:
+    """Generate an identity-conditioned three-angle sheet through the user's ComfyUI workflow."""
+    plan_character = next(
+        (item for item in (p.plan.characters if p.plan else [])
+         if item.name.casefold() == character_name.casefold()),
+        None,
+    )
+    if plan_character is None:
+        raise ValueError(f"Unknown character: {character_name}")
+    bible = ensure_visual_bible(p)
+    bible_character = next(
+        (item for item in bible.get("characters", [])
+         if str(item.get("name", "")).casefold() == character_name.casefold()),
+        {},
+    )
+    refs = p.settings.get("char_refs") or {}
+    reference = next((Path(raw) for key, raw in refs.items()
+                      if str(key).casefold() == character_name.casefold() and raw and Path(raw).is_file()), None)
+    if reference is None:
+        raw = bible_character.get("referenceImagePath")
+        reference = Path(raw) if raw and Path(raw).is_file() else None
+    if reference is None:
+        raise FileNotFoundError("Generate or upload a character reference image before making a turnaround sheet.")
+    endpoint = str(p.settings.get("comfyui_url") or config.comfyui_url() or "")
+    allow_remote = bool(p.settings.get("comfyui_remote", False))
+    workflow_path = Path(str(p.settings.get("comfyui_image_workflow_json") or ""))
+    if not workflow_path.is_file():
+        raise FileNotFoundError("Upload an exported ComfyUI identity workflow in Providers first.")
+    preset = str(p.settings.get("comfyui_image_preset", "pulid_flux_identity"))
+    prompt = (
+        f"Create one clean character turnaround reference sheet for {plan_character.name}. "
+        "Show exactly three full-body views of the same person in separate equal panels: front, three-quarter, "
+        "and side profile. Preserve identical face, age, body proportions, hair, clothing, accessories, and "
+        "lighting across all panels. Neutral plain background, no extra people, no text or labels. "
+        f"Character look: {plan_character.look}. Face: {plan_character.face}. "
+        f"Wardrobe: {plan_character.clothing}. Accessories: {plan_character.accessories}."
+    )
+    slug = re.sub(r"[^a-z0-9]+", "-", character_name.casefold()).strip("-") or "character"
+    output = p.dir / "characters" / f"turnaround_{slug}.png"
+    result = comfyui_bridge.generate_identity_image(
+        endpoint, preset, workflow_path, reference, prompt, output, allow_remote=allow_remote,
+    )
+    p.data.setdefault("character_turnarounds", {})[character_name] = str(result)
+    p.save()
+    if log:
+        log(f"🧍 Turnaround sheet generated for {character_name}; approve it manually to replace the master reference.")
+    return result
 
 
 MOTION_PRESETS = ("dolly_in", "dolly_out", "orbital_left", "orbital_right", "circle", "vertical_rise")
@@ -1079,32 +1428,101 @@ def ensure_image(p: Project, sc: planner.Scene, log: Callable[[str], None]) -> P
     refs = scene_refs(p, sc)
     s = p.settings
     bible = ensure_visual_bible(p)
+    identity_enabled = bool(s.get("face_identity_qa", False))
+    identity_refs = scene_character_references(p, sc) if identity_enabled else {}
+    try:
+        identity_threshold = float(s.get("min_face_similarity", 0.45))
+    except (TypeError, ValueError):
+        identity_threshold = 0.45
+    if not math.isfinite(identity_threshold):
+        identity_threshold = 0.45
+    identity_threshold = max(0.0, min(1.0, identity_threshold))
+    try:
+        identity_retries = int(s.get("max_identity_retries", 2))
+    except (TypeError, ValueError):
+        identity_retries = 2
+    identity_retries = max(0, min(5, identity_retries))
     seed = st.get("seed")
     if bible.get("approved"):
         plan = p.plan
         index = next((i for i, scene in enumerate(plan.scenes) if scene.id == sc.id), 0) if plan else 0
         seed = (int(bible["seedBase"]) + index * 104729) % (2 ** 31 - 1) or 1
         st["seed"] = seed
+    if identity_enabled and identity_refs and seed is None:
+        stable_seed = int(hashlib.sha256(
+            f"{p.id}:{sc.id}:{prompt}:face-identity".encode("utf-8")
+        ).hexdigest()[:8], 16) % (2 ** 31 - 1)
+        seed = stable_seed or 1
+        st["seed"] = seed
+    identity_fingerprint = None
+    if identity_enabled and identity_refs:
+        identity_fingerprint = (
+            identity_threshold, identity_retries,
+            {name: [_reference_sig(str(path)) for path in paths]
+             for name, paths in identity_refs.items()},
+        )
     if bible.get("approved"):
         visual_fingerprint = (bible.get("visualMode"), bible.get("stylePrefix"), bible.get("globalNegativePrompt"),
                               bible.get("seedBase"))
-        fp = _fp("img", prompt, _negative(p, sc), s["image_engine"], seed, visual_fingerprint, W, H,
-                 [_reference_sig(str(r)) for r in refs], s.get("openrouter_image_model"), s["allow_paid"],
-                 s["allow_stock"])
+        fingerprint_args = (
+            "img", prompt, _negative(p, sc), s["image_engine"], seed, visual_fingerprint, W, H,
+            [_reference_sig(str(r)) for r in refs], s.get("openrouter_image_model"), s["allow_paid"],
+            s["allow_stock"],
+        )
+        fp = _fp(*fingerprint_args, identity_fingerprint) if identity_fingerprint else _fp(*fingerprint_args)
     else:
-        fp = _fp("img", prompt, _negative(p, sc), s["image_engine"], seed, W, H,
-                 [_file_sig(str(r)) for r in refs], s.get("openrouter_image_model"), s["allow_paid"],
-                 s["allow_stock"])
+        fingerprint_args = (
+            "img", prompt, _negative(p, sc), s["image_engine"], seed, W, H,
+            [_file_sig(str(r)) for r in refs], s.get("openrouter_image_model"), s["allow_paid"],
+            s["allow_stock"],
+        )
+        fp = _fp(*fingerprint_args, identity_fingerprint) if identity_fingerprint else _fp(*fingerprint_args)
     out = p.scene_dir(sc.id) / "image.jpg"
     if st.get("image_fp") == fp and out.exists():
         return out
-    res = images.generate_image(prompt, out, W, H, seed=seed, engine=s["image_engine"], refs=refs,
-                                negative=_negative(p, sc), stock_query=sc.stock_query,
-                                openrouter_model=s.get("openrouter_image_model", ""), allow_paid=s["allow_paid"],
-                                allow_stock=s["allow_stock"], log=log)
+    attempts = []
+    candidate_path = out
+    attempt_count = identity_retries if identity_enabled and identity_refs else 0
+    base_seed = int(seed) if seed is not None else 0
+    for attempt in range(attempt_count + 1):
+        attempt_seed = (base_seed + attempt * 7919) % (2 ** 31 - 1) or 1
+        candidate_path = (
+            p.scene_dir(sc.id) / "face_identity" / f"attempt_{attempt}_{attempt_seed}.jpg"
+            if attempt_count else out
+        )
+        res = images.generate_image(
+            prompt, candidate_path, W, H, seed=attempt_seed if identity_enabled and identity_refs else seed,
+            engine=s["image_engine"], refs=refs, negative=_negative(p, sc),
+            stock_query=sc.stock_query, openrouter_model=s.get("openrouter_image_model", ""),
+            allow_paid=s["allow_paid"], allow_stock=s["allow_stock"], log=log,
+        )
+        if not (identity_enabled and identity_refs) or res.engine in ("pexels", "pixabay"):
+            break
+        report = quality.verify_face_identity(candidate_path, identity_refs, identity_threshold)
+        attempts.append({"seed": attempt_seed, "image": str(candidate_path), **report})
+        scores = ", ".join(
+            f"{row['character']}={row['similarity']:.3f}"
+            for row in report.get("characters", []) if row.get("similarity") is not None
+        ) or report.get("detail", report["status"])
+        log(f"🧑 Face identity QA · {sc.title} · seed {attempt_seed}: {scores}")
+        if report["status"] != "drift" or attempt >= attempt_count:
+            break
+        log(f"🔁 Face identity below {identity_threshold:.2f}; retrying with deterministic seed {attempt_seed + 7919}.")
+    if candidate_path != out:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        temporary = out.with_name(out.stem + ".identity.part" + out.suffix)
+        shutil.copyfile(candidate_path, temporary)
+        temporary.replace(out)
     with p.lock:
         st.update(image_fp=fp, image=str(out), image_engine=res.engine, image_model=res.model,
                   image_warnings=res.warnings, image_prompt_used=prompt)
+        if attempts:
+            st["face_identity_qa"] = {
+                "status": attempts[-1]["status"], "threshold": identity_threshold,
+                "attempts": attempts,
+            }
+        else:
+            st.pop("face_identity_qa", None)
         if res.engine in ("pexels", "pixabay"):
             provider = "Local Vault" if str(res.model).startswith("Local vault") else (
                 "Pexels" if res.engine == "pexels" else "Pixabay"
@@ -1114,6 +1532,62 @@ def ensure_image(p: Project, sc: planner.Scene, log: Callable[[str], None]) -> P
             st.pop("image_provider", None)
             st.pop("image_credit", None)
     return out
+
+
+def generate_identity_checked_keyframe(
+    p: Project, sc: planner.Scene, prompt: str, out: Path, width: int, height: int,
+    seed: int, refs: List[Path], log: Optional[Callable[[str], None]] = None,
+    engine: str = "auto",
+):
+    """Generate a free-tier keyframe and deterministically reroll only on measured identity drift."""
+    settings = p.settings
+    identity_refs = scene_character_references(p, sc) if settings.get("face_identity_qa", False) else {}
+    try:
+        threshold = float(settings.get("min_face_similarity", 0.45))
+    except (TypeError, ValueError):
+        threshold = 0.45
+    if not math.isfinite(threshold):
+        threshold = 0.45
+    threshold = max(0.0, min(1.0, threshold))
+    try:
+        retries = int(settings.get("max_identity_retries", 2))
+    except (TypeError, ValueError):
+        retries = 2
+    retries = max(0, min(5, retries)) if identity_refs else 0
+    attempts = []
+    out = Path(out)
+    for attempt in range(retries + 1):
+        attempt_seed = (int(seed) + attempt * 7919) % (2 ** 31 - 1) or 1
+        candidate = (
+            out.parent / "face_identity" / f"{out.stem}_{attempt_seed}{out.suffix}"
+            if retries else out
+        )
+        result = images.generate_image(
+            prompt, candidate, width, height, seed=attempt_seed,
+            engine=engine, refs=refs, negative=_negative(p, sc),
+            allow_paid=False, allow_stock=False,
+            openrouter_model=settings.get("openrouter_image_model", ""), log=log,
+        )
+        if not identity_refs:
+            break
+        report = quality.verify_face_identity(candidate, identity_refs, threshold)
+        attempts.append({"seed": attempt_seed, "image": str(candidate), **report})
+        if log:
+            log(f"🧑 Face identity QA · {sc.title} keyframe · seed {attempt_seed}: {report['status']}")
+        if report["status"] != "drift" or attempt == retries:
+            break
+        if log:
+            log(f"🔁 Keyframe identity below {threshold:.2f}; rerolling with deterministic seed {attempt_seed + 7919}.")
+    if candidate != out:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        temporary = out.with_name(out.stem + ".identity.part" + out.suffix)
+        shutil.copyfile(candidate, temporary)
+        temporary.replace(out)
+    if attempts:
+        p.state(sc.id).setdefault("face_identity_keyframes", {})[out.name] = {
+            "status": attempts[-1]["status"], "threshold": threshold, "attempts": attempts,
+        }
+    return result
 
 
 def generate_variations(p: Project, sc: planner.Scene, n: int = 3, log=None) -> List[str]:
@@ -1185,16 +1659,27 @@ def ensure_visual(p: Project, sc: planner.Scene, log: Callable[[str], None],
             else:
                 try:
                     preset = str(s.get("comfyui_video_preset", "wan22_video"))
+                    scene_index = next((i for i, item in enumerate(p.plan.scenes) if item.id == sc.id), 0) \
+                        if p.plan else 0
+                    continuity_prompt = filmmaking.world_state_prompt(p.plan, scene_index) if p.plan else ""
+                    motion_prompt = " ".join(filter(None, (
+                        sc.video_prompt or sc.image_prompt or sc.title,
+                        continuity_prompt, filmmaking.continuity_prompt(sc),
+                    )))
+                    continuity_frame = Path(st.get("continuity_first_frame", ""))
+                    if not (sc.continuity_mode == "extend" and continuity_frame.is_file()):
+                        continuity_frame = None
                     comfyui_bridge.validate_endpoint(
                         base_url,
                         allow_remote=(src == "comfyui_remote" and bool(s.get("allow_remote_comfy", False))),
                     )
                     workflow = comfyui_bridge.prepare_video_workflow(
-                        preset, Path(workflow_path), sc.video_prompt or sc.image_prompt or sc.title,
+                        preset, Path(workflow_path), motion_prompt,
+                        first_frame=continuity_frame, base_url=base_url,
                     )
                     out = p.scene_dir(sc.id) / "comfyui.mp4"
-                    fp = _fp("comfyui", base_url, workflow_path, preset, sc.video_prompt, st.get("seed"),
-                             sc.duration)
+                    fp = _fp("comfyui", base_url, workflow_path, preset, motion_prompt, st.get("seed"),
+                             sc.duration, _file_sig(str(continuity_frame)) if continuity_frame else "")
                     if st.get("comfyui_fp") == fp and out.is_file():
                         return "video", out
                     result = video.generate_comfy_clip(
@@ -1208,42 +1693,24 @@ def ensure_visual(p: Project, sc: planner.Scene, log: Callable[[str], None],
         src = fallback if fallback in ("original_motion", "ai_image") else "original_motion"
     if src == "flow_manual":
         if sc.is_hero_scene:
-            first = st.get("locked_image") or st.get("image")
+            scene_position = next((index for index, item in enumerate(p.plan.scenes) if item.id == sc.id), 0) \
+                if p.plan else 0
+            continuity_frame = Path(st.get("continuity_first_frame", ""))
+            first = str(continuity_frame) if sc.continuity_mode == "extend" and continuity_frame.is_file() \
+                else (st.get("locked_image") or st.get("image"))
             if not first:
                 first = ensure_image(p, sc, log)
             pack = p.scene_dir(sc.id) / "flow_pack.json"
             try:
                 bible = ensure_visual_bible(p)
-                character_references = []
-                for character in bible.get("characters", []):
-                    if character.get("name") in sc.characters:
-                        reference = character.get("referenceImagePath")
-                        if reference and Path(reference).is_file():
-                            character_references.append(str(reference))
-                master_reference = bible.get("masterReferencePath", "")
+                selected_references = filmmaking.scene_reference_paths(p, sc)
                 flow_references = {
-                    "characters": character_references,
-                    "styles": [master_reference] if master_reference and Path(master_reference).is_file() else [],
-                    "environments": [], "objects": [], "compositions": [],
+                    "characters": [str(path) for path in selected_references.get("character", [])],
+                    "styles": [str(path) for path in selected_references.get("style", [])],
+                    "environments": [str(path) for path in selected_references.get("environment", [])],
+                    "objects": [str(path) for path in selected_references.get("object", [])],
+                    "compositions": [],
                 }
-                environment = next(
-                    (item for item in (p.plan.environments if p.plan else [])
-                     if item.name.casefold() == sc.environment.casefold()),
-                    None,
-                )
-                if environment:
-                    flow_references["environments"].extend(
-                        path for path in environment.reference_images if path and Path(path).is_file()
-                    )
-                object_map = {
-                    item.name.casefold(): item for item in (p.plan.objects if p.plan else [])
-                }
-                for object_name in sc.objects:
-                    item = object_map.get(object_name.casefold())
-                    if item:
-                        flow_references["objects"].extend(
-                            path for path in item.reference_images if path and Path(path).is_file()
-                        )
                 reference_root = p.scene_dir(sc.id) / "video_references"
                 reference_files = list(reference_root.iterdir()) if reference_root.is_dir() else []
                 first_references = [path for path in reference_files if path.is_file() and path.stem.endswith("_first")]
@@ -1255,6 +1722,11 @@ def ensure_visual(p: Project, sc: planner.Scene, log: Callable[[str], None],
                     flow_last_frame = max(last_references, key=lambda path: path.stat().st_mtime)
                 elif st.get("flow_last_frame") and Path(st["flow_last_frame"]).is_file():
                     flow_last_frame = Path(st["flow_last_frame"])
+                if flow_last_frame is None and sc.shot_tier == 1:
+                    try:
+                        flow_last_frame = generate_flow_end_keyframe(p, sc, Path(first), log=log)
+                    except Exception as exc:
+                        log(f"⚠️ Free Flow end-keyframe generation unavailable: {exc}")
                 for reference_path in reference_files:
                     name = reference_path.stem.casefold()
                     if not reference_path.is_file():
@@ -1272,11 +1744,11 @@ def ensure_visual(p: Project, sc: planner.Scene, log: Callable[[str], None],
                 video.export_flow_pack(
                     sc, Path(first), pack, plan=p.plan, visual_bible=bible,
                     references=flow_references,
-                    scene_index=next(
-                        (index + 1 for index, item in enumerate(p.plan.scenes) if item.id == sc.id), 0,
-                    ) if p.plan else 0,
+                    scene_index=scene_position + 1 if p.plan else 0,
                     aspect_ratio=str(s.get("aspect", "16:9")),
                     last_frame=flow_last_frame,
+                    world_state_tags=filmmaking.world_state_for_scene(p.plan, scene_position)
+                    if p.plan else [],
                 )
                 log(f"🧳 Flow pack ready for manual generation: {pack}")
             except Exception as exc:
@@ -1302,7 +1774,14 @@ def ensure_visual(p: Project, sc: planner.Scene, log: Callable[[str], None],
                 if model_data else None
             estimate_usd = float(estimate) if estimate is not None else None
             out = p.scene_dir(sc.id) / "ai_video.mp4"
-            fp = _fp("ai_video", model, sc.video_prompt, st.get("seed"))
+            scene_index = next((i for i, item in enumerate(p.plan.scenes) if item.id == sc.id), 0) \
+                if p.plan else 0
+            motion_prompt = " ".join(filter(None, (
+                sc.video_prompt or sc.image_prompt,
+                filmmaking.world_state_prompt(p.plan, scene_index) if p.plan else "",
+                filmmaking.continuity_prompt(sc),
+            )))
+            fp = _fp("ai_video", model, motion_prompt, st.get("seed"))
             if st.get("ai_video_fp") == fp and out.is_file():
                 return "video", out
             reserved = False
@@ -1320,10 +1799,13 @@ def ensure_visual(p: Project, sc: planner.Scene, log: Callable[[str], None],
                     elif daily_reserved:
                         cache.settle_video_budget(estimate_usd, 0.0)
             if reserved:
-                first = st.get("locked_image") or st.get("image")
+                continuity_frame = Path(st.get("continuity_first_frame", ""))
+                first = (str(continuity_frame)
+                         if sc.continuity_mode == "extend" and continuity_frame.is_file()
+                         else (st.get("locked_image") or st.get("image")))
                 try:
                     result = video.generate_ai_clip(
-                        sc.video_prompt or sc.image_prompt, out, model, sc.duration,
+                        motion_prompt, out, model, sc.duration,
                         s.get("ai_video_res", "720p"),
                         "9:16" if "9:16" in str(s.get("aspect", "")) else "16:9",
                         first_frame=Path(first) if first and Path(first).is_file() else None,
@@ -1375,6 +1857,13 @@ def generate_video_candidates(
         scene = next((item for item in (plan.scenes if plan else []) if item.id == scene_id), None)
         if scene is None:
             raise ValueError(f"Storyboard scene {scene_id!r} no longer exists.")
+        scene_index = next((i for i, item in enumerate(plan.scenes) if item.id == scene_id), 0) if plan else 0
+        continuity_prompt = filmmaking.world_state_prompt(plan, scene_index) if plan else ""
+        continuity_prompt = "\n".join(filter(None, (
+            continuity_prompt, filmmaking.continuity_prompt(scene),
+        )))
+        if continuity_prompt and continuity_prompt not in request.prompt:
+            request = request.model_copy(update={"prompt": f"{request.prompt}\n{continuity_prompt}"})
         manager = video_generation.VideoGenerationManager()
         discovered = manager.discover(p.settings)
         if provider_id:
@@ -1659,7 +2148,12 @@ def ensure_voice(p: Project, sc: planner.Scene, log: Callable[[str], None]) -> L
 
 def scene_length(p: Project, sc: planner.Scene, parts: List[Dict[str, Any]], trans_out: float) -> float:
     voice_end = (parts[-1]["offset"] + parts[-1]["duration"]) if parts else 0.0
-    speech = LEAD_IN + voice_end + TAIL if parts else 0.0
+    if parts and sc.audio_trail_out_sec > 0.0 and trans_out > 0.0:
+        speech = max(
+            0.0, LEAD_IN + voice_end - float(sc.audio_lead_in_sec) - float(sc.audio_trail_out_sec),
+        )
+    else:
+        speech = LEAD_IN + voice_end + TAIL if parts else 0.0
     return round(max(sc.duration, speech) + trans_out, 3)
 
 
@@ -1711,6 +2205,29 @@ def render_spec(p: Project, sc: planner.Scene, idx: int, kind: str, src: Path, c
             render.validate_cube_lut_text(lut_path.read_text(encoding="utf-8-sig"))
         except (OSError, UnicodeError, ValueError) as exc:
             raise RuntimeError(f"Selected 3D LUT is invalid: {exc}") from exc
+    bible = ensure_visual_bible(p)
+    reference_path = str(bible.get("masterReferencePath") or "")
+    if not reference_path or not Path(reference_path).is_file():
+        first_scene = p.plan.scenes[0] if p.plan and p.plan.scenes else None
+        first_state = p.state(first_scene.id) if first_scene else {}
+        reference_path = str(
+            first_state.get("locked_image") or first_state.get("image")
+            or first_state.get("hero_clip") or (first_scene.hero_clip if first_scene else "")
+        )
+    if not reference_path or not Path(reference_path).is_file():
+        reference_path = ""
+    environment_description = sc.environment
+    if p.plan:
+        environment_description = next(
+            (f"{environment.name} {environment.description}" for environment in p.plan.environments
+             if environment.name.casefold() == sc.environment.casefold()),
+            environment_description,
+        )
+    acoustic_space = sc.acoustic_space
+    if acoustic_space == "auto":
+        acoustic_space = audio.suggest_acoustic_space(
+            f"{environment_description} {sc.atmosphere} {sc.ambience}"
+        )
     return render.SceneRenderSpec(
         out_path=p.scene_dir(sc.id) / "clip.mp4", width=W, height=H, fps=int(s["fps"]), duration=clip_len,
         source_type=kind, source_path=src, camera=sc.camera_move, intensity=float(s["camera_intensity"]),
@@ -1721,7 +2238,10 @@ def render_spec(p: Project, sc: planner.Scene, idx: int, kind: str, src: Path, c
         chroma=float(s["chroma"]) + (0.6 if anim == "Chromatic aberration" else 0.0),
         sharpen=float(s["sharpen"]), motion_blur=anim == "Motion blur", animation=anim,
         lut_path=lut_path, lut_strength=float(s.get("lut_strength", 1.0)),
-        halation=float(s.get("halation", 0.0)), gate_weave=bool(s.get("gate_weave", False)),
+        halation=float(s.get("halation", 0.0)), film_emulation=bool(s.get("film_emulation", True)),
+        color_reference_path=Path(reference_path) if reference_path else None,
+        color_match_strength=float(s.get("color_match_strength", 0.45)),
+        gate_weave=bool(s.get("gate_weave", False)),
         caption_chunks=chunks,
         caption_style="None" if s.get("kinetic_captions", False) else s["subtitle_style"],
         overlay_text=overlay, overlay_kind=sc.overlay_kind,
@@ -1780,6 +2300,8 @@ def spec_fingerprint(spec: render.SceneRenderSpec) -> str:
     if spec.lut_path:
         d["lut_strength"] = float(spec.lut_strength)
         d["lut_sha256"] = _reference_sig(str(spec.lut_path))
+    if spec.color_reference_path:
+        d["color_reference_sha256"] = _reference_sig(str(spec.color_reference_path))
     if spec.video_source != "original_motion":
         d["videoSource"] = spec.video_source
         d["motion_preset"] = spec.motion_preset
@@ -2003,13 +2525,23 @@ def run_plan(p: Project, ev: threading.Event, script: str = "", extra: str = "",
             "Use only supported facts from these notes, preserve uncertainty, do not invent citations or precise "
             "claims, and do not present unsourced details as verified."
         )
-    plan = planner.generate_plan(p.data["idea"], s["style"], int(s["scene_count"]), float(s["scene_duration"]),
-                                 s["language"], s.get("tone", ""), s.get("audience", ""), script, extra,
-                                 log=p.log, progress=prog,
-                                 channel_name=str(s.get("channel_name", "")),
-                                 voice_branding=bool(s.get("voice_branding", True)),
-                                 target_minutes=target_min)
+    production_mode = str(s.get("production_mode", "youtube_narrated"))
+    if production_mode == "cinema_screenplay" and script.strip():
+        plan = planner.plan_from_fountain(
+            script, p.data["idea"], s["style"], float(s["scene_duration"]),
+        )
+    else:
+        plan = planner.generate_plan(
+            p.data["idea"], s["style"], int(s["scene_count"]), float(s["scene_duration"]),
+            s["language"], s.get("tone", ""), s.get("audience", ""), script, extra,
+            log=p.log, progress=prog,
+            channel_name=str(s.get("channel_name", "")),
+            voice_branding=bool(s.get("voice_branding", True)),
+            target_minutes=target_min, production_mode=production_mode,
+        )
     flag_hero_scenes(plan)
+    if production_mode == "cinema_screenplay":
+        filmmaking.assign_shot_tiers(plan, s)
     for sc in plan.scenes:
         if sc.source == "ai_image" and s.get("default_source") in ("original_motion", "stock_video"):
             sc.source = s["default_source"]
@@ -2260,8 +2792,26 @@ def produce(p: Project, ev: threading.Event, scene_ids: Optional[List[str]], ass
                            "again (finished scenes are reused).")
     if not scene_ids or assemble:
         _align_project_voice(p)
-    qa = quality.inspect_project(plan, p.data.get("scene_state") or {}, p.settings.get("char_refs") or {},
-                                 render_size(p.settings)[:2])
+    qa_character_refs = dict(p.settings.get("char_refs") or {})
+    bible = ensure_visual_bible(p)
+    for character in bible.get("characters", []):
+        name, reference = character.get("name"), character.get("referenceImagePath")
+        if name and reference and Path(reference).is_file():
+            qa_character_refs.setdefault(name, reference)
+    try:
+        qa_identity_threshold = float(p.settings.get("min_face_similarity", 0.45))
+    except (TypeError, ValueError):
+        qa_identity_threshold = 0.45
+    if not math.isfinite(qa_identity_threshold):
+        qa_identity_threshold = 0.45
+    qa_identity_threshold = max(0.0, min(1.0, qa_identity_threshold))
+    qa = quality.inspect_project(
+        plan, p.data.get("scene_state") or {}, qa_character_refs, render_size(p.settings)[:2],
+        enable_face_identity=bool(p.settings.get("face_identity_qa", False)),
+        min_face_similarity=qa_identity_threshold,
+        enable_vision_critic=bool(p.settings.get("vision_critic_qa", False)),
+        vision_model=str(p.settings.get("ollama_vision_model", "")),
+    )
     with p.lock:
         p.data["visual_qa"] = qa
     for issue in qa["issues"]:
@@ -2488,6 +3038,7 @@ def assemble_film(p: Project, ev: threading.Event) -> None:
     stage("🔊 Building voice, music and sound design", 0.9)
     voice_tr = audio.Track(work / "voice.wav", total)
     fx_tr = audio.Track(work / "fx.wav", total)
+    room_tone_loop = audio.room_tone(6.0, int(hashlib.sha256(p.id.encode("utf-8")).hexdigest()[:8], 16))
     all_chunks: List[render.CaptionChunk] = []
     cues = []
     external_voiceover = s.get("external_voiceover_path", "")
@@ -2507,35 +3058,91 @@ def assemble_film(p: Project, ev: threading.Event) -> None:
                 "extend the project duration before rendering."
             )
         voice_tr.add(audio.decode(external_audio), 0.0, 1.0)
+    previous_dialogue_end = None
     for i, sc in enumerate(scenes):
         st = p.state(sc.id)
         S = starts[i]
-        for part in st.get("voice_parts", []):
-            if not external_voiceover:
-                voice_tr.add(audio.decode(Path(part["path"])), S + LEAD_IN + part["offset"], 1.0)
+        parts = st.get("voice_parts", [])
+        if not external_voiceover and parts:
+            dialogue_duration = float(parts[-1]["offset"]) + float(parts[-1]["duration"])
+            audio_start, _audio_end = audio.scene_audio_timing(
+                S + LEAD_IN, sc.audio_lead_in_sec, sc.audio_trail_out_sec,
+                dialogue_duration, previous_dialogue_end,
+            )
+            acoustic_space = sc.acoustic_space
+            if acoustic_space == "auto":
+                env_description = sc.environment
+                if plan:
+                    env_description = next(
+                        (f"{environment.name} {environment.description}"
+                         for environment in plan.environments
+                         if environment.name.casefold() == sc.environment.casefold()),
+                        env_description,
+                    )
+                acoustic_space = audio.suggest_acoustic_space(
+                    f"{env_description} {sc.atmosphere} {sc.ambience}"
+                )
+            for part in parts:
+                voice_path = audio.process_scene_voice(
+                    Path(part["path"]), acoustic_space,
+                    p.scene_dir(sc.id) / "acoustic_cache",
+                )
+                voice_signal = audio.apply_stereo_pan(
+                    audio.decode(voice_path), sc.stereo_pan,
+                )
+                voice_tr.add(voice_signal, audio_start + float(part["offset"]), 1.0)
                 has_voice = True
+            previous_dialogue_end = audio_start + dialogue_duration
         for c in caption_chunks(p, st.get("voice_parts", []), durs[i], tdur[i] if i < n - 1 else 0.0):
             all_chunks.append(render.CaptionChunk(c.start + S, c.end + S, c.words,
                                                   [(a + S, b + S) for a, b in c.word_times]))
         end = S + durs[i]
         cues.append((S, end, _cue_for(sc, i, n)))
+        room_db = float(sc.room_tone_db) if float(sc.room_tone_db) < 0.0 else -60.0
+        room_end = min(total, end + float(sc.audio_trail_out_sec))
+        fx_tr.add_loop(
+            room_tone_loop, S, room_end, 10.0 ** ((room_db + 18.0) / 20.0),
+            fade=0.25, offset=S,
+        )
         if s.get("ambience_on", True) and sc.ambience and sc.ambience != "none":
             amb = audio.ambience_loop(sc.ambience)
             if amb:
                 fx_tr.add_loop(audio.decode(amb), S, end, 0.55, fade=0.8, offset=S)
-        if s.get("sfx_on", True) and sc.sfx and sc.sfx != "none":
-            fxp = None
-            if s.get("local_foley", False):
+        should_make_auto_foley = bool(s.get("auto_synced_foley", False))
+        scene_state = p.state(sc.id)
+        saved_stem = scene_state.get("synced_foley_path")
+        current_clip = Path(clips[i]) if i < len(clips) else None
+        if (saved_stem and scene_state.get("synced_foley_source_sig")
+                != (_file_sig(str(current_clip)) if current_clip and current_clip.is_file() else "")):
+            saved_stem = ""
+        if s.get("sfx_on", True) and (
+            (sc.sfx and sc.sfx != "none") or should_make_auto_foley
+            or (saved_stem and Path(saved_stem).is_file())
+        ):
+            fxp = Path(saved_stem) if saved_stem and Path(saved_stem).is_file() else None
+            if fxp is None and (s.get("local_foley", False) or should_make_auto_foley):
                 try:
+                    foley_prompt = " ".join(part for part in (
+                        f"Action: {sc.action}." if sc.action else "",
+                        f"Scene: {sc.video_prompt or sc.title}.",
+                        f"Ambience: {sc.ambience}." if sc.ambience and sc.ambience != "none" else "",
+                        f"Foley: {sc.sfx}." if sc.sfx and sc.sfx != "none" else "",
+                        "Synchronized environmental sound effects only; no music or speech.",
+                    ) if part)
                     fxp = audio.generate_mmaudio(
-                        f"Sound effect: {sc.sfx}. Scene: {sc.video_prompt or sc.title}.",
-                        min(12.0, max(1.0, durs[i])),
-                        p.scene_dir(sc.id) / f"mmaudio_{sc.sfx}.wav",
+                        foley_prompt,
+                        max(1.0, durs[i]),
+                        p.scene_dir(sc.id) / "mmaudio_synced.wav",
                         seed=int(p.state(sc.id).get("seed") or i + 1),
+                        video_path=current_clip if current_clip and current_clip.is_file() else None,
                     )
+                    if fxp and current_clip and current_clip.is_file():
+                        scene_state["synced_foley_path"] = str(fxp)
+                        scene_state["synced_foley_source"] = str(current_clip)
+                        scene_state["synced_foley_source_sig"] = _file_sig(str(current_clip))
                 except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
                     p.log(f"⚠️ Local MMAudio unavailable for scene {i + 1}; using the built-in SFX: {exc}")
-            if fxp is None:
+            if fxp is None and sc.sfx and sc.sfx != "none":
                 fxp = audio.sfx(sc.sfx)
             if fxp:
                 sig = audio.decode(fxp)
@@ -2751,10 +3358,13 @@ def assemble_film(p: Project, ev: threading.Event) -> None:
             p.log(f"⚠️ {warning}")
         enhanced_video = Path(enhancement_result["output"]) if enhancement_result["applied"] else silent
         p.log(f"✨ Enhancement preset: {preset}")
-    export_video, postprocess = render.vulkan_video_postprocess(
+    export_video, postprocess = render.neural_finish_video(
         enhanced_video, work / "vulkan_cache", int(s["fps"]),
         upscale=bool(s.get("vulkan_upscale", False)),
         interpolation=str(s.get("frame_interpolation", "none")),
+        motion_blur=bool(s.get("neural_motion_blur", False)),
+        codeformer=bool(s.get("codeformer_restoration", False)),
+        codeformer_fidelity=float(s.get("codeformer_fidelity", 0.65)),
         should_cancel=ev.is_set,
     )
     for warning in postprocess.get("warnings", []):

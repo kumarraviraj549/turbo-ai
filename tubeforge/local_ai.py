@@ -19,6 +19,7 @@ SERVICE_ENV = {
     "qwen3_tts": "QWEN3_TTS_URL",
     "dia": "DIA_TTS_URL",
     "mmaudio": "MMAUDIO_URL",
+    "ollama": "OLLAMA_URL",
 }
 
 
@@ -118,3 +119,75 @@ def normalize_audio(source: Path, destination: Path) -> Path:
         raise RuntimeError(f"Could not normalize local AI audio: {result.stderr[-300:]}")
     temporary.replace(destination)
     return destination
+
+
+def ollama_installed_models() -> list:
+    """List locally installed Ollama models only; this endpoint never initiates a model pull."""
+    base = service_url("ollama")
+    response = requests.get(base + "/api/tags", timeout=15, allow_redirects=False)
+    if not response.ok:
+        raise RuntimeError(f"Local Ollama returned HTTP {response.status_code} while listing installed models.")
+    try:
+        models = response.json().get("models", [])
+    except (ValueError, AttributeError) as exc:
+        raise RuntimeError("Local Ollama returned an invalid model list.") from exc
+    return sorted({
+        str(item.get("name", "")).strip()
+        for item in models if isinstance(item, dict) and item.get("name")
+    })
+
+
+def ollama_vision_critic(image_path: Path, model: str, prompt: str) -> dict:
+    """Run an explicitly requested local VLM critique using an already-installed Ollama model."""
+    image_path = Path(image_path)
+    model = str(model or "").strip()
+    if not image_path.is_file():
+        raise FileNotFoundError(f"Vision QA image is missing: {image_path}")
+    if not model:
+        raise ValueError("Select an installed Ollama vision model before running the Vision Critic.")
+    if image_path.stat().st_size > 100 * 1024 * 1024:
+        raise ValueError("Vision QA image exceeds the 100 MiB local processing limit.")
+    installed = ollama_installed_models()
+    if model not in installed:
+        raise ValueError(f"Ollama model {model!r} is not installed locally; no download was attempted.")
+
+    from PIL import Image
+    with Image.open(image_path) as source:
+        image = source.convert("RGB")
+        image.thumbnail((1024, 1024))
+        import io
+        buffer = io.BytesIO()
+        image.save(buffer, format="JPEG", quality=82)
+    payload = {
+        "model": model,
+        "prompt": prompt,
+        "images": [base64.b64encode(buffer.getvalue()).decode("ascii")],
+        "stream": False,
+        "format": "json",
+    }
+    response = requests.post(
+        service_url("ollama") + "/api/generate", json=payload, timeout=300,
+        allow_redirects=False,
+    )
+    if not response.ok:
+        raise RuntimeError(f"Local Ollama vision request returned HTTP {response.status_code}.")
+    try:
+        raw = response.json().get("response", "")
+        result = json.loads(raw) if isinstance(raw, str) else raw
+    except (ValueError, AttributeError, TypeError) as exc:
+        raise RuntimeError("Local Ollama vision model did not return valid JSON.") from exc
+    if not isinstance(result, dict):
+        raise RuntimeError("Local Ollama vision model returned an unexpected response.")
+    checks = (
+        ("deformed_hands", "Deformed hands were flagged."),
+        ("wrong_character_count", "The visible character count may be wrong."),
+        ("environment_mismatch", "The frame may not match the scene environment."),
+    )
+    issues = [message for key, message in checks if result.get(key) is True]
+    return {
+        "status": "review" if issues else "passed",
+        "issues": issues,
+        "checks": {key: bool(result.get(key, False)) for key, _ in checks},
+        "notes": str(result.get("notes", ""))[:1000],
+        "confidence": max(0.0, min(1.0, float(result.get("confidence", 0.0) or 0.0))),
+    }

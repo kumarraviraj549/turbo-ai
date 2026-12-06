@@ -3,10 +3,14 @@ ambience beds and sound effects, timeline track building, and the final mix (voi
 SFX, EBU R128 loudness normalisation). Everything is generated locally - no stock music API exists for the
 configured providers, so the score is honestly labelled as a generated score."""
 import hashlib
+import base64
+import functools
 import json
 import math
 import re
 import subprocess
+import threading
+import tempfile
 import wave
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -19,6 +23,10 @@ from .config import CACHE_DIR
 SR = 44100
 AUDIO_CACHE = CACHE_DIR / "audio"
 SCORE_VERSION = 2
+ACOUSTIC_IR_DIR = Path(__file__).resolve().parents[1] / "assets" / "acoustic_irs"
+ACOUSTIC_SPACES = (
+    "dry", "small_room", "large_hall", "outdoor_street", "forest", "cave", "car_interior", "phone_call",
+)
 
 NOTE = {"C": 0, "C#": 1, "D": 2, "D#": 3, "E": 4, "F": 5, "F#": 6, "G": 7, "G#": 8, "A": 9, "A#": 10, "B": 11}
 
@@ -41,6 +49,167 @@ MOODS: Dict[str, Dict] = {
 }
 CUE_LEVELS = {"calm": (0.75, 0.0), "build": (0.9, 0.55), "climax": (1.0, 1.0), "tension": (0.85, 0.7),
               "resolve": (0.8, 0.2), "silence": (0.0, 0.0), "": (0.85, 0.45)}
+
+
+def suggest_acoustic_space(environment: str) -> str:
+    """Map Environment Bible text to a deterministic local acoustic preset."""
+    text = str(environment or "").casefold()
+    rules = (
+        (("phone", "call", "radio", "telephone"), "phone_call"),
+        (("car", "vehicle", "cabin", "interior vehicle"), "car_interior"),
+        (("cave", "cavern", "tunnel"), "cave"),
+        (("forest", "woods", "jungle"), "forest"),
+        (("street", "city", "urban", "alley"), "outdoor_street"),
+        (("hall", "cathedral", "church", "warehouse", "arena"), "large_hall"),
+        (("room", "office", "bedroom", "kitchen", "home"), "small_room"),
+        (("outdoor", "outside", "beach", "field", "desert"), "dry"),
+    )
+    return next((preset for terms, preset in rules if any(term in text for term in terms)), "dry")
+
+
+def generate_impulse_response(environment: str, cache_dir: Optional[Path] = None,
+                              sample_rate: int = SR) -> Path:
+    """Synthesize a small deterministic stereo IR using only NumPy and the standard library."""
+    preset = str(environment or "dry").lower()
+    if preset not in ACOUSTIC_SPACES:
+        preset = "dry"
+    root = Path(cache_dir) if cache_dir is not None else ACOUSTIC_IR_DIR
+    root.mkdir(parents=True, exist_ok=True)
+    output = root / f"{preset}_{sample_rate}.wav"
+    if output.is_file():
+        return output
+    seconds, decay, wet = {
+        "dry": (0.08, 0.12, 0.0), "small_room": (0.34, 0.30, 0.32),
+        "large_hall": (1.35, 0.95, 0.48), "outdoor_street": (0.48, 0.32, 0.25),
+        "forest": (0.62, 0.42, 0.22), "cave": (1.55, 1.15, 0.50),
+        "car_interior": (0.22, 0.20, 0.24), "phone_call": (0.12, 0.10, 0.0),
+    }[preset]
+    count = max(2, int(seconds * sample_rate))
+    seed = int(hashlib.sha256(f"tubeforge-ir-v1:{preset}:{sample_rate}".encode("ascii")).hexdigest()[:8], 16)
+    rng = np.random.default_rng(seed)
+    time_axis = np.arange(count, dtype=np.float32) / float(sample_rate)
+    envelope = np.exp(-time_axis / max(0.01, decay)).astype(np.float32)
+    reflections = rng.standard_normal(count).astype(np.float32) * envelope * wet
+    reflections[0] += 1.0
+    for delay, gain in ((0.011, 0.22), (0.019, 0.13), (0.031, 0.08)):
+        index = int(delay * sample_rate)
+        if index < count:
+            reflections[index] += gain
+    ir = np.column_stack((reflections, np.roll(reflections, int(0.0007 * sample_rate)))).astype(np.float32)
+    temporary = output.with_name(f"{output.stem}.{threading.get_ident()}.tmp.wav")
+    _write_pcm_wav(temporary, ir)
+    temporary.replace(output)
+    return output
+
+
+@functools.lru_cache(maxsize=32)
+def ffmpeg_has_filter(name: str) -> bool:
+    try:
+        result = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-filters"], capture_output=True, text=True, check=False,
+        )
+    except OSError:
+        return False
+    return result.returncode == 0 and bool(re.search(rf"\b{re.escape(name)}\b", result.stdout))
+
+
+def acoustic_filter(environment: str, afir_available: bool = True, aecho_available: bool = True,
+                    eq_available: bool = True) -> str:
+    preset = str(environment or "dry").lower()
+    if preset not in ACOUSTIC_SPACES:
+        preset = "dry"
+    if afir_available and preset not in ("dry", "phone_call"):
+        return "afir=dry=1:wet=0.18"
+    if preset == "phone_call":
+        filters = "highpass=f=300,lowpass=f=3400" if eq_available else "anull"
+        return filters + (",aecho=0.8:0.88:22:0.12" if aecho_available else "")
+    if preset == "dry":
+        return "anull"
+    return "aecho=0.8:0.88:48:0.18" if aecho_available else "anull"
+
+
+def process_scene_voice(path: Path, environment: str = "dry", cache_dir: Optional[Path] = None) -> Path:
+    """Cache per-scene acoustic processing and fall back when local FFmpeg lacks afir."""
+    path = Path(path)
+    preset = str(environment or "dry").lower()
+    if preset not in ACOUSTIC_SPACES:
+        preset = "dry"
+    if preset == "dry":
+        return path
+    afir_available = ffmpeg_has_filter("afir") and preset not in ("phone_call",)
+    aecho_available = ffmpeg_has_filter("aecho")
+    eq_available = ffmpeg_has_filter("highpass") and ffmpeg_has_filter("lowpass")
+    ir = generate_impulse_response(preset) if afir_available else None
+    source_hash = _file_sha256(path)
+    output_dir = Path(cache_dir) if cache_dir is not None else path.parent
+    output_dir.mkdir(parents=True, exist_ok=True)
+    ir_hash = _file_sha256(ir) if ir is not None else "fallback"
+    key = hashlib.sha256(
+        f"scene-reverb-v3:{source_hash}:{preset}:{afir_available}:{aecho_available}:"
+        f"{eq_available}:{ir_hash}".encode("ascii")
+    ).hexdigest()[:20]
+    output = output_dir / f"voice_{key}.wav"
+    if output.is_file():
+        return output
+    temporary = output.with_name(f"{output.stem}.{threading.get_ident()}.tmp.wav")
+    if ir is not None:
+        graph = f"[0:a][1:a]afir=dry=1:wet=0.18[a]"
+        command = ["ffmpeg", "-y", "-v", "error", "-i", str(path), "-i", str(ir),
+                   "-filter_complex", graph, "-map", "[a]", "-ar", str(SR), "-ac", "2", str(temporary)]
+    else:
+        command = ["ffmpeg", "-y", "-v", "error", "-i", str(path), "-af",
+                   acoustic_filter(preset, False, aecho_available, eq_available),
+                   "-ar", str(SR), "-ac", "2", str(temporary)]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, check=False)
+    except OSError as exc:
+        raise RuntimeError(f"FFmpeg is required for scene acoustic processing: {exc}") from exc
+    if result.returncode:
+        temporary.unlink(missing_ok=True)
+        if ir is not None:
+            try:
+                fallback = subprocess.run(
+                    ["ffmpeg", "-y", "-v", "error", "-i", str(path), "-af",
+                     acoustic_filter(preset, False, aecho_available, eq_available),
+                     "-ar", str(SR), "-ac", "2", str(temporary)],
+                    capture_output=True, text=True, check=False,
+                )
+            except OSError as exc:
+                raise RuntimeError(f"FFmpeg fallback for scene reverb could not start: {exc}") from exc
+            if fallback.returncode:
+                temporary.unlink(missing_ok=True)
+                raise RuntimeError(f"scene reverb failed: {fallback.stderr[-400:]}")
+        else:
+            raise RuntimeError(f"scene acoustic processing failed: {result.stderr[-400:]}")
+    temporary.replace(output)
+    return output
+
+
+def scene_audio_timing(scene_start: float, lead_in: float, trail_out: float, dialogue_duration: float,
+                       previous_dialogue_end: Optional[float] = None) -> Tuple[float, float]:
+    """Return a safe J/L-cut audio window, limiting a J-cut to the prior dialogue tail."""
+    requested_lead = float(np.clip(lead_in, 0.0, 2.0))
+    requested_trail = float(np.clip(trail_out, 0.0, 3.0))
+    start = max(0.0, float(scene_start) - requested_lead)
+    if previous_dialogue_end is not None:
+        start = max(start, float(previous_dialogue_end) + 0.03)
+    return start, start + max(0.0, float(dialogue_duration)) + requested_trail
+
+
+def apply_stereo_pan(data: np.ndarray, pan: float) -> np.ndarray:
+    audio = np.asarray(data, dtype=np.float32)
+    if audio.ndim != 2 or audio.shape[1] != 2:
+        raise ValueError("stereo pan expects a two-channel audio array")
+    value = float(np.clip(pan, -1.0, 1.0))
+    gains = np.sqrt(np.maximum(0.0, [1.0 - value, 1.0 + value])).astype(np.float32)
+    return audio * gains[None, :]
+
+
+def room_tone(seconds: float, seed: int = 0) -> np.ndarray:
+    """Deterministic, very low-level stereo room tone; gain is applied by the timeline mixer."""
+    count = max(0, int(float(seconds) * SR))
+    rng = np.random.default_rng(int(seed) % (2 ** 32))
+    return (rng.standard_normal((count, 2)).astype(np.float32) * 0.12)
 
 
 def _midi_hz(semi_from_a4: float) -> float:
@@ -517,6 +686,43 @@ def apply_speech_ducking(music: np.ndarray, voice: np.ndarray, target_db: float 
     return (music * gains[:, None] * pause_boost[:, None]).astype(np.float32)
 
 
+def apply_presence_ducking(music: np.ndarray, voice: np.ndarray, attenuation_db: float = -4.5,
+                           block_seconds: float = 0.093) -> np.ndarray:
+    """Reduce only music's 1–4 kHz presence band during active speech."""
+    music = np.asarray(music, dtype=np.float32)
+    voice = np.asarray(voice, dtype=np.float32)
+    length = min(len(music), len(voice))
+    if length <= 0:
+        return music
+    frame_size = 4096
+    hop = max(512, min(frame_size // 2, int(block_seconds * SR)))
+    window = np.hanning(frame_size).astype(np.float32)
+    gain = 10.0 ** (float(np.clip(attenuation_db, -12.0, 0.0)) / 20.0)
+    frequencies = np.fft.rfftfreq(frame_size, d=1.0 / SR)
+    presence_bins = (frequencies >= 1000.0) & (frequencies <= 4000.0)
+    padded_music = np.pad(music[:length], ((frame_size // 2, frame_size // 2), (0, 0)))
+    padded_voice = np.pad(voice[:length], ((frame_size // 2, frame_size // 2), (0, 0)))
+    output = np.zeros_like(padded_music)
+    weights = np.zeros(padded_music.shape[0], dtype=np.float32)
+    for start in range(0, padded_music.shape[0] - frame_size + 1, hop):
+        end = start + frame_size
+        segment = padded_music[start:end]
+        speech = padded_voice[start:end]
+        transformed = np.fft.rfft(segment * window[:, None], axis=0)
+        if float(np.sqrt(np.mean(speech * speech))) >= 0.0025:
+            transformed[presence_bins] *= gain
+        rendered = np.fft.irfft(transformed, n=frame_size, axis=0).astype(np.float32)
+        output[start:end] += rendered * window[:, None]
+        weights[start:end] += window * window
+    center = frame_size // 2
+    weight_slice = weights[center:center + length]
+    output_slice = output[center:center + length]
+    valid = weight_slice > 1e-8
+    result = music[:length].copy()
+    result[valid] = output_slice[valid] / weight_slice[valid, None]
+    return result
+
+
 class Track:
     """Disk-backed stereo timeline (keeps RAM flat for long-form films)."""
 
@@ -630,31 +836,163 @@ def generate_ace_music(out: Path, total: float, mood: str, prompt: str = "", see
     return cached
 
 
-def generate_mmaudio(prompt: str, duration: float, out: Path, seed: int = 1) -> Path:
-    """Generates optional short foley from an explicitly configured local MMAudio endpoint."""
+MMAUDIO_MAX_DURATION = 20.0
+MMAUDIO_MAX_VIDEO_BYTES = 50 * 1024 * 1024
+
+
+def _prepare_mmaudio_video_segment(source: Path, output: Path, offset: float, duration: float) -> Path:
+    """Create a small, silent video payload for the local sound-generation bridge."""
+    output.parent.mkdir(parents=True, exist_ok=True)
+    result = subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-ss", f"{offset:.3f}", "-i", str(source),
+         "-t", f"{duration:.3f}", "-map", "0:v:0",
+         "-vf", "fps=12,scale=640:360:force_original_aspect_ratio=decrease,"
+                "pad=640:360:(ow-iw)/2:(oh-ih)/2",
+         "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "32",
+         "-movflags", "+faststart", str(output)],
+        capture_output=True, text=True, timeout=300, check=False,
+    )
+    if result.returncode or not output.is_file() or output.stat().st_size == 0:
+        output.unlink(missing_ok=True)
+        raise RuntimeError(f"Could not prepare a bounded MMAudio video segment: {result.stderr[-300:]}")
+    if output.stat().st_size > MMAUDIO_MAX_VIDEO_BYTES:
+        output.unlink(missing_ok=True)
+        raise ValueError("Compressed MMAudio scene segment still exceeds the 50 MiB local request limit.")
+    return output
+
+
+def _write_mmaudio_segments(paths: Sequence[Path], durations: Sequence[float], total: float,
+                            destination: Path) -> Path:
+    """Concatenate normalized Foley segments and pad short model responses to their timeline slots."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_name(destination.stem + ".part.wav")
+    first = wave.open(str(paths[0]), "rb")
+    params = first.getparams()
+    first.close()
+    if params.nchannels not in (1, 2) or params.sampwidth not in (1, 2, 3, 4) or params.framerate <= 0:
+        raise RuntimeError("MMAudio returned an unsupported WAV format.")
+    frame_bytes = params.nchannels * params.sampwidth
+    with wave.open(str(temporary), "wb") as target:
+        target.setnchannels(params.nchannels)
+        target.setsampwidth(params.sampwidth)
+        target.setframerate(params.framerate)
+        for path, segment_duration in zip(paths, durations):
+            target_frames = int(round(segment_duration * params.framerate))
+            with wave.open(str(path), "rb") as source:
+                if source.getparams()[:3] != params[:3]:
+                    raise RuntimeError("MMAudio segment WAV formats do not match.")
+                frames = source.readframes(target_frames)
+            actual_frames = len(frames) // frame_bytes
+            if actual_frames < target_frames:
+                frames += b"\0" * ((target_frames - actual_frames) * frame_bytes)
+            target.writeframes(frames)
+        target_frames = int(round(total * params.framerate))
+        if target.getnframes() < target_frames:
+            target.writeframes(b"\0" * ((target_frames - target.getnframes()) * frame_bytes))
+    temporary.replace(destination)
+    return destination
+
+
+def _copy_mmaudio_cache(cached: Path, out: Path) -> Path:
+    out = Path(out)
+    if out == cached:
+        return cached
+    out.parent.mkdir(parents=True, exist_ok=True)
+    temporary = out.with_name(out.name + ".tmp")
+    temporary.write_bytes(cached.read_bytes())
+    temporary.replace(out)
+    return out
+
+
+def _generate_mmaudio_segments(prompt: str, duration: float, out: Path, seed: int,
+                               video_path: Path) -> Path:
+    source_hash = _file_sha256(video_path)
+    key = hashlib.sha256(
+        f"mmaudio-segmented-v1:{prompt.strip()}:{duration:.3f}:{int(seed)}:{source_hash}".encode("utf-8")
+    ).hexdigest()
+    cached = CACHE_DIR / "mmaudio" / f"{key}.wav"
+    if not cached.is_file():
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        segment_paths = []
+        segment_durations = []
+        with tempfile.TemporaryDirectory(prefix="mmaudio_segments_", dir=cached.parent) as temp_dir:
+            work = Path(temp_dir)
+            offset = 0.0
+            index = 0
+            while offset < duration - 1e-6:
+                segment_duration = min(MMAUDIO_MAX_DURATION, duration - offset)
+                segment_video = _prepare_mmaudio_video_segment(
+                    video_path, work / f"video_{index:03d}.mp4", offset, segment_duration,
+                )
+                segment_audio = generate_mmaudio(
+                    prompt, segment_duration, work / f"audio_{index:03d}.wav",
+                    seed=int(seed) + index * 7919, video_path=segment_video,
+                )
+                segment_paths.append(segment_audio)
+                segment_durations.append(segment_duration)
+                offset += segment_duration
+                index += 1
+            _write_mmaudio_segments(segment_paths, segment_durations, duration, cached)
+    return _copy_mmaudio_cache(cached, Path(out))
+
+
+def generate_mmaudio(prompt: str, duration: float, out: Path, seed: int = 1,
+                     video_path: Optional[Path] = None) -> Path:
+    """Generate full-duration cached Foley through the loopback MMAudio bridge."""
     if not prompt.strip():
         raise ValueError("MMAudio foley prompt must not be empty.")
-    seconds = max(1.0, min(20.0, float(duration)))
+    requested_seconds = float(duration)
+    if not math.isfinite(requested_seconds) or requested_seconds <= 0:
+        raise ValueError("MMAudio foley duration must be a positive finite number.")
+    video_path = Path(video_path) if video_path is not None else None
+    if requested_seconds > MMAUDIO_MAX_DURATION:
+        if video_path is None:
+            raise ValueError(
+                f"MMAudio supports at most {MMAUDIO_MAX_DURATION:g} seconds per request; "
+                "a scene video is required to generate a longer synchronized stem."
+            )
+        if not video_path.is_file():
+            raise FileNotFoundError(f"MMAudio scene clip is missing: {video_path}")
+        return _generate_mmaudio_segments(
+            prompt, requested_seconds, Path(out), int(seed), video_path,
+        )
+    seconds = max(1.0, requested_seconds)
+    clip_hash = ""
+    payload = {"prompt": prompt.strip(), "duration_seconds": seconds, "seed": int(seed)}
+    if video_path is not None:
+        if not video_path.is_file():
+            raise FileNotFoundError(f"MMAudio scene clip is missing: {video_path}")
+        if video_path.stat().st_size > MMAUDIO_MAX_VIDEO_BYTES:
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix="mmaudio_video_", dir=CACHE_DIR) as temp_dir:
+                prepared = _prepare_mmaudio_video_segment(
+                    video_path, Path(temp_dir) / "scene.mp4", 0.0, seconds,
+                )
+                return generate_mmaudio(
+                    prompt, seconds, out, seed=seed, video_path=prepared,
+                )
+        clip_data = video_path.read_bytes()
+        clip_hash = hashlib.sha256(clip_data).hexdigest()
+        payload.update({
+            "video_base64": base64.b64encode(clip_data).decode("ascii"),
+            "video_filename": video_path.name,
+            "video_sha256": clip_hash,
+        })
     key = hashlib.sha256(
-        f"mmaudio-v1:{prompt.strip()}:{seconds:.2f}:{int(seed)}".encode("utf-8")
+        f"mmaudio-v2:{prompt.strip()}:{seconds:.2f}:{int(seed)}:{clip_hash}".encode("utf-8")
     ).hexdigest()
     cached = CACHE_DIR / "mmaudio" / f"{key}.wav"
     if not cached.is_file():
         raw = cached.with_name(cached.stem + ".source.bin")
         try:
             local_ai.generate_audio(
-                "mmaudio", {"prompt": prompt.strip(), "duration_seconds": seconds, "seed": int(seed)},
-                raw, timeout=300,
+                "mmaudio", payload, raw, timeout=600 if video_path else 300,
             )
             local_ai.normalize_audio(raw, cached)
         finally:
             raw.unlink(missing_ok=True)
     if Path(out) != cached:
-        Path(out).parent.mkdir(parents=True, exist_ok=True)
-        temporary = Path(out).with_name(Path(out).name + ".tmp")
-        temporary.write_bytes(cached.read_bytes())
-        temporary.replace(out)
-        return Path(out)
+        return _copy_mmaudio_cache(cached, Path(out))
     return cached
 
 
@@ -890,6 +1228,7 @@ def mix_final(voice: Optional[Path], music: Optional[Path], fx: Optional[Path], 
         if duck_db is None:
             target_db = float(np.clip(-22.0 - 4.0 * float(duck), -26.0, -22.0))
         music_audio = apply_speech_ducking(music_audio, voice_audio, target_db=target_db)
+        music_audio = apply_presence_ducking(music_audio, voice_audio)
 
     length = max(1, int(total * SR))
     if stem_dir is not None:

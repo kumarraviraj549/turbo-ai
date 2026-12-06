@@ -13,10 +13,12 @@ from typing import Any, List, Optional
 
 import streamlit as st
 import streamlit.components.v1 as components
+from PIL import Image as PILImage, ImageDraw
 
 import base64
 import io
 import re
+from urllib.parse import urlparse
 from . import advanced_features, ai_music_director, alignment, audio, batch_queue, broll_vault, cache, cinema, comfyui_bridge, config, export_presets, filmmaking, http, images, jobs, llm, localization, mla_dubbing, planner, procedural, render, thumbnail_lab, timeline_qa, tts, video, video_generation
 from . import youtube_upload
 
@@ -652,6 +654,27 @@ def page_create() -> None:
 
     st.markdown("# Create a video")
     st.caption("Start with a topic. TubeForge will plan the story, visuals, narration, soundtrack and export.")
+    production_modes = {
+        "youtube_narrated": "YouTube narrated (existing workflow)",
+        "cinema_screenplay": "Cinema screenplay (dialogue + multi-shot coverage)",
+    }
+    current_mode = str((p.settings if p else {}).get(
+        "production_mode", st.session_state.get("tf_production_mode_new", "youtube_narrated")
+    ))
+    mode_key = f"tf_production_mode_{p.id if p else 'new'}"
+    production_mode = st.selectbox(
+        "Production mode", list(production_modes),
+        index=list(production_modes).index(current_mode)
+        if current_mode in production_modes else 0,
+        format_func=lambda value: production_modes[value],
+        key=mode_key, disabled=running,
+        help="Cinema Screenplay plans playable action and dialogue, then splits dramatic beats into coverage shots.",
+    )
+    if p and p.settings.get("production_mode", "youtube_narrated") != production_mode:
+        p.settings["production_mode"] = production_mode
+        p.save()
+    elif not p:
+        st.session_state["tf_production_mode_new"] = production_mode
     with st.container(border=True):
         beginner_idea_key = f"tf_beginner_idea_{_pid() or 'new'}"
         if beginner_idea_key not in st.session_state:
@@ -691,6 +714,7 @@ def page_create() -> None:
                 "target_duration": duration, "aspect": aspect, "language": language,
                 "voice_engine": voice_engine, "voice": voice_options[0][0] if voice_options else "",
                 "default_source": "original_motion", "image_engine": "auto",
+                "production_mode": production_mode,
                 "allow_paid": False, "allow_stock": False, "allow_paid_video": False,
                 "shorts_teaser": not short, "video_kind": video_kind,
                 "tone": {"Cinematic documentary": "cinematic, factual, immersive",
@@ -706,7 +730,7 @@ def page_create() -> None:
             started = jobs.MANAGER.start_full(
                 project, extra=director_notes, auto_settings=True,
                 preserve_auto_settings=["style", "aspect", "target_duration", "scene_count", "scene_duration",
-                                        "language", "voice_engine", "voice", "video_kind", "tone"],
+                                        "language", "voice_engine", "voice", "video_kind", "tone", "production_mode"],
             )
             if not started:
                 st.error("A job is already running for this project. Open its Render page to check progress.")
@@ -743,7 +767,10 @@ def page_create() -> None:
                         placeholder="e.g. A futuristic city where humans and AI live together, discovering an ancient energy source beneath the neon streets",
                         key=idea_key, disabled=running)
     with st.expander("📜 I already have a script or director notes (optional)", expanded=False):
-        script = st.text_area("Paste a narration script: the AI keeps your words and directs the visuals", height=140,
+        script_label = ("Paste a Fountain screenplay (INT./EXT. headings, action, CHARACTER cues and dialogue)"
+                        if production_mode == "cinema_screenplay"
+                        else "Paste a narration script: the AI keeps your words and directs the visuals")
+        script = st.text_area(script_label, height=140,
                               key=f"tf_script_{_pid()}", disabled=running)
         extra = st.text_area("Extra director notes (optional)", height=70, key=f"tf_extra_{_pid()}",
                              placeholder="e.g. end on a hopeful sunrise, include a chase scene, dramatic lighting", disabled=running)
@@ -866,6 +893,7 @@ def page_create() -> None:
             voice = tts.voice_options(lang, voice_engine)[0][0]
             combined_research = "\n\n".join(part for part in (research_notes.strip(), imported_research) if part)
             pr = jobs.create_project(idea.strip(), {
+                "production_mode": production_mode,
                 "style": style, "scene_count": n, "scene_duration": float(dur),
                 "target_duration": float(target_sec),
                 "aspect": aspect, "language": lang, "voice": voice, "voice_engine": voice_engine,
@@ -1046,6 +1074,51 @@ def page_story() -> None:
         return
     running = _running(p)
     rev = p.data.get("rev", 0)
+    modes = ["youtube_narrated", "cinema_screenplay"]
+    mode = st.selectbox(
+        "Production mode", modes,
+        index=modes.index(p.settings.get("production_mode", "youtube_narrated"))
+        if p.settings.get("production_mode", "youtube_narrated") in modes else 0,
+        format_func=lambda value: {
+            "youtube_narrated": "YouTube narrated (existing workflow)",
+            "cinema_screenplay": "Cinema screenplay",
+        }[value],
+        key=f"tf_{p.id}_story_production_mode", disabled=running,
+    )
+    if mode != p.settings.get("production_mode", "youtube_narrated"):
+        p.settings["production_mode"] = mode
+        p.save()
+    if mode == "cinema_screenplay":
+        with st.expander("🎭 Fountain screenplay → cinematic coverage", expanded=True):
+            screenplay = st.text_area(
+                "Screenplay draft",
+                value=str(p.data.get("screenplay_draft", "")),
+                height=220,
+                key=f"tf_{p.id}_screenplay_draft",
+                disabled=running,
+                help="Use INT./EXT. headings, action, CHARACTER cues and dialogue. Optional annotations: SUBTEXT:, "
+                     "PAUSE 2s, STATE: and CLEAR:.",
+            )
+            if st.button(
+                "Split screenplay into coverage shots",
+                key=f"tf_{p.id}_screenplay_split",
+                type="primary", disabled=running or not screenplay.strip(),
+            ):
+                try:
+                    new_plan = planner.plan_from_fountain(
+                        screenplay, p.data.get("idea", ""), p.settings.get("style", "Hollywood Blockbuster"),
+                        float(p.settings.get("scene_duration", 6.0)),
+                    )
+                    jobs.flag_hero_scenes(new_plan)
+                    filmmaking.assign_shot_tiers(new_plan, p.settings)
+                    p.data["screenplay_draft"] = screenplay
+                    p.settings["scene_count"] = len(new_plan.scenes)
+                    p.set_plan(new_plan)
+                    p.save()
+                    _flash(f"Created {len(new_plan.scenes)} screenplay coverage shots")
+                    st.rerun()
+                except (TypeError, ValueError) as exc:
+                    st.error(f"Could not split screenplay: {exc}")
     with st.form(f"tf_{p.id}_story_{rev}"):
         c1, c2 = st.columns([2, 1])
         title = c1.text_input("Film title", plan.title)
@@ -1125,6 +1198,44 @@ def page_story() -> None:
                                             lambda pr, ev, nm=ch.name: jobs.generate_character_ref(pr, nm, pr.log))
                     st.session_state[f"tf_was_running_{p.id}"] = True
                     st.rerun()
+                turnaround = (p.data.get("character_turnarounds") or {}).get(ch.name, "")
+                can_turnaround = bool(
+                    ref and Path(ref).is_file()
+                    and p.settings.get("comfyui_image_workflow_json")
+                    and (p.settings.get("comfyui_url") or config.comfyui_url())
+                )
+                if st.button(
+                    "🧍 Generate 3-angle character turnaround sheet",
+                    key=f"tf_{p.id}_turnaround_{ci}",
+                    disabled=running or not can_turnaround,
+                    width="stretch",
+                    help="Requires a character reference and an exported identity workflow configured in Providers.",
+                ):
+                    if jobs.MANAGER.start_task(
+                        p, "character_turnaround",
+                        lambda pr, _event, nm=ch.name: jobs.generate_character_turnaround(pr, nm, pr.log),
+                    ):
+                        st.session_state[f"tf_was_running_{p.id}"] = True
+                        st.rerun()
+                    st.warning("Another background job is already running.")
+                if turnaround and Path(turnaround).is_file():
+                    st.image(turnaround, caption=f"{ch.name} · generated 3-angle turnaround", width="stretch")
+                    if st.button(
+                        "Use turnaround as master character reference",
+                        key=f"tf_{p.id}_approve_turnaround_{ci}",
+                        disabled=running,
+                    ):
+                        p.settings.setdefault("char_refs", {})[ch.name] = turnaround
+                        bible = jobs.ensure_visual_bible(p)
+                        entry = next((item for item in bible.get("characters", [])
+                                      if str(item.get("name", "")).casefold() == ch.name.casefold()), None)
+                        if entry is not None:
+                            entry["referenceImagePath"] = turnaround
+                            bible["approved"] = False
+                            p.data["visualBible"] = bible
+                        p.save()
+                        st.success("Turnaround approved as the character's master reference.")
+                        st.rerun()
                 if ref and st.button("Remove", key=f"tf_{p.id}_chrm_{ci}"):
                     p.settings["char_refs"].pop(ch.name, None)
                     p.save()
@@ -1604,6 +1715,37 @@ def _scene_editor(p: jobs.Project, plan: planner.CinematicPlan, i: int, running:
                 ending_frame = shot_row3[1].text_area(
                     "Ending-frame description", sc.ending_frame, height=58
                 )
+                screen_row = st.columns(2)
+                screenplay_heading = screen_row[0].text_input("Screenplay scene heading", sc.screenplay_heading)
+                subtext = screen_row[1].text_input("Playable subtext", sc.subtext)
+                pause_row = st.columns(3)
+                dramatic_pause = pause_row[0].number_input(
+                    "Dramatic pause (s)", 0.0, 30.0, float(sc.dramatic_pause_sec), 0.25,
+                )
+                continuity_mode = pause_row[1].selectbox(
+                    "Continuity mode", ["jump_to", "extend"],
+                    index=["jump_to", "extend"].index(sc.continuity_mode),
+                    format_func=lambda value: {
+                        "extend": "Extend prior motion",
+                        "jump_to": "Jump to angle, same moment",
+                    }[value],
+                    help="Extend continues prior motion; Jump to angle preserves the moment, people, lighting and geography.",
+                )
+                eyeline_directions = ["left", "right", "center", "camera"]
+                eyeline = pause_row[2].selectbox(
+                    "Eyeline direction", eyeline_directions,
+                    index=eyeline_directions.index(sc.eyeline_direction),
+                )
+                state_row = st.columns(2)
+                world_state_tags = state_row[0].text_input(
+                    "Persistent world state (comma separated)", ", ".join(sc.world_state_tags),
+                    help="Physical details carry into downstream prompts until cleared.",
+                )
+                world_state_clears = state_row[1].text_input(
+                    "Clear prior state (comma separated)", ", ".join(sc.world_state_clears),
+                )
+                if sc.shot_tier:
+                    st.caption(f"Automatic $0 shot tier: Tier {sc.shot_tier}")
                 reference_options = [
                     *[f"character:{name}" for name in character_names],
                     *[f"environment:{name}" for name in environment_names],
@@ -1633,6 +1775,38 @@ def _scene_editor(p: jobs.Project, plan: planner.CinematicPlan, i: int, running:
                 amb = k3.selectbox("Ambience", cinema.AMBIENCES, index=cinema.AMBIENCES.index(sc.ambience))
                 ok = ["Title", "Subtitle", "Lower third", "Chapter"]
                 okind = k4.selectbox("Overlay type", ok, index=ok.index(sc.overlay_kind) if sc.overlay_kind in ok else 0)
+                acoustic_description = next(
+                    (f"{item.name} {item.description}" for item in plan.environments
+                     if item.name.casefold() == environment.casefold()),
+                    environment,
+                )
+                acoustic_description = f"{acoustic_description} {atmo} {sc.ambience}"
+                acoustic_options = ["auto"] + list(audio.ACOUSTIC_SPACES)
+                acoustic_space = st.selectbox(
+                    "Acoustic space",
+                    acoustic_options,
+                    index=acoustic_options.index(sc.acoustic_space)
+                    if sc.acoustic_space in acoustic_options else 0,
+                    format_func=lambda value: (
+                        f"Auto · {audio.suggest_acoustic_space(acoustic_description).replace('_', ' ').title()}"
+                        if value == "auto" else value.replace("_", " ").title()
+                    ),
+                    help="Auto matches the selected Environment Bible location; voices use a local procedural impulse response.",
+                )
+                ac1, ac2, ac3, ac4 = st.columns(4)
+                audio_lead_in = ac1.slider(
+                    "J-cut lead-in (s)", 0.0, 2.0, float(sc.audio_lead_in_sec), 0.05,
+                    help="Bring this scene's voice into the previous shot; automatically avoids overlapping prior dialogue.",
+                )
+                audio_trail_out = ac2.slider(
+                    "L-cut trail-out (s)", 0.0, 3.0, float(sc.audio_trail_out_sec), 0.05,
+                    help="Leave room for this scene's voice/reverb to carry across the next cut.",
+                )
+                room_tone_db = ac3.slider(
+                    "Room tone level (dB)", -80.0, 0.0, float(sc.room_tone_db), 1.0,
+                    help="0 dB selects the subtle automatic bed (-60 dBFS); lower values quiet it further.",
+                )
+                stereo_pan = ac4.slider("Stereo pan", -1.0, 1.0, float(sc.stereo_pan), 0.05)
                 overlay = st.text_input("On-screen text overlay (optional)", sc.overlay_text)
                 upl = st.file_uploader("Upload your own image / video for this scene", key=f"tf_{p.id}_upl_{sc.id}_{rev}",
                                        type=["png", "jpg", "jpeg", "webp", "mp4", "mov", "webm", "m4v"])
@@ -1687,6 +1861,60 @@ def _scene_editor(p: jobs.Project, plan: planner.CinematicPlan, i: int, running:
                             st.error(f"Could not attach the local vault asset: {exc}")
                 else:
                     st.caption("No local match. Add media from Dashboard to search the vault before stock providers.")
+            with st.expander("🧩 Ingredients Mixer · multi-reference keyframe", expanded=False):
+                saved_ingredients = st_.get("ingredients") or {}
+                character_options = [name for name in sc.characters if name]
+                object_options = [name for name in sc.objects if name]
+                selected_ingredient_characters = st.multiselect(
+                    "Characters", character_options,
+                    default=[name for name in saved_ingredients.get("characters", character_options)
+                             if name in character_options],
+                    key=f"tf_{p.id}_ingredients_characters_{sc.id}",
+                    disabled=running,
+                )
+                selected_ingredient_environment = st.checkbox(
+                    f"Environment · {sc.environment or 'not assigned'}",
+                    value=bool(saved_ingredients.get("environment", bool(sc.environment))),
+                    key=f"tf_{p.id}_ingredients_environment_{sc.id}",
+                    disabled=running or not sc.environment,
+                )
+                selected_ingredient_objects = st.multiselect(
+                    "Props / objects", object_options,
+                    default=[name for name in saved_ingredients.get("objects", object_options)
+                             if name in object_options],
+                    key=f"tf_{p.id}_ingredients_objects_{sc.id}",
+                    disabled=running,
+                )
+                bible_master = (p.data.get("visualBible") or {}).get("masterReferencePath", "")
+                selected_ingredient_style = st.checkbox(
+                    "Style reference" + (" · Visual Bible master" if bible_master else " · unavailable"),
+                    value=bool(saved_ingredients.get("style", bool(bible_master))),
+                    key=f"tf_{p.id}_ingredients_style_{sc.id}",
+                    disabled=running or not (bible_master and Path(bible_master).is_file()),
+                )
+                if st.button(
+                    "Save ingredients", key=f"tf_{p.id}_ingredients_save_{sc.id}", disabled=running,
+                ):
+                    try:
+                        filmmaking.save_ingredient_selection(p, sc.id, {
+                            "characters": selected_ingredient_characters,
+                            "environment": selected_ingredient_environment,
+                            "objects": selected_ingredient_objects,
+                            "style": selected_ingredient_style,
+                        })
+                        _flash("Saved multi-reference keyframe ingredients")
+                        st.rerun()
+                    except (TypeError, ValueError) as exc:
+                        st.error(f"Could not save ingredients: {exc}")
+                refs_by_role = filmmaking.scene_reference_paths(p, sc)
+                st.caption("Saved reference roles feed the provider-neutral multi-reference request; no generation starts here.")
+                for role, paths in refs_by_role.items():
+                    if paths:
+                        st.markdown(f"**{role.title()} references**")
+                        ref_cols = st.columns(min(4, len(paths)))
+                        for ref_index, ref_path in enumerate(paths[:4]):
+                            with ref_cols[ref_index % len(ref_cols)]:
+                                st.image(str(ref_path), caption=ref_path.name, width="stretch")
             current_image = st_.get("locked_image") or st_.get("image")
             with st.expander("🩹 Surgical ComfyUI scene edit", expanded=False):
                 edit_prompt = st.text_input(
@@ -1696,6 +1924,38 @@ def _scene_editor(p: jobs.Project, plan: planner.CinematicPlan, i: int, running:
                 )
                 st.caption("Uses the selected FLUX Kontext / Qwen-Image-Edit exported workflow and preserves the original "
                            "frame. Review the result, then render this scene to update its clip.")
+                mask_path = st_.get("keyframe_region_mask", "")
+                if current_image and Path(current_image).is_file():
+                    with PILImage.open(current_image) as source_image:
+                        mask_width, mask_height = source_image.size
+                    st.caption("Region mask editor · white pixels are the inpaint/edit region.")
+                    mx, my, mw, mh = st.columns(4)
+                    mask_left = mx.slider("Left %", 0, 99, 20, key=f"tf_{p.id}_mask_x_{sc.id}", disabled=running)
+                    mask_top = my.slider("Top %", 0, 99, 20, key=f"tf_{p.id}_mask_y_{sc.id}", disabled=running)
+                    mask_w = mw.slider("Width %", 1, 100, 30, key=f"tf_{p.id}_mask_w_{sc.id}", disabled=running)
+                    mask_h = mh.slider("Height %", 1, 100, 30, key=f"tf_{p.id}_mask_h_{sc.id}", disabled=running)
+                    region_mask = PILImage.new("L", (mask_width, mask_height), 0)
+                    draw = ImageDraw.Draw(region_mask)
+                    x0 = int(mask_width * mask_left / 100)
+                    y0 = int(mask_height * mask_top / 100)
+                    x1 = min(mask_width - 1, x0 + max(1, int(mask_width * mask_w / 100)))
+                    y1 = min(mask_height - 1, y0 + max(1, int(mask_height * mask_h / 100)))
+                    draw.rectangle((x0, y0, x1, y1), fill=255)
+                    st.image(region_mask, caption="Binary edit mask preview", width=220)
+                    if st.button(
+                        "Save binary mask beside scene", key=f"tf_{p.id}_mask_save_{sc.id}", disabled=running,
+                    ):
+                        mask_target = p.scene_dir(sc.id) / "keyframe_region_mask.png"
+                        advanced_features.create_binary_region_mask(
+                            mask_width, mask_height, mask_left, mask_top, mask_w, mask_h, mask_target,
+                        )
+                        st_["keyframe_region_mask"] = str(mask_target)
+                        p.settings["advanced_object_edit_mask_path"] = str(mask_target)
+                        p.save()
+                        _flash("Saved binary inpaint mask")
+                        st.rerun()
+                    if mask_path and Path(mask_path).is_file():
+                        st.caption(f"Active mask: {Path(mask_path).name}")
                 if st.button(
                     "Run surgical edit", key=f"tf_{p.id}_surgical_run_{sc.id}",
                     disabled=running or not (current_image and Path(current_image).is_file()
@@ -1706,7 +1966,7 @@ def _scene_editor(p: jobs.Project, plan: planner.CinematicPlan, i: int, running:
                     preset = p.settings.get("comfyui_edit_preset", "flux_kontext_edit")
                     target = p.scene_dir(sc.id) / (
                         "surgical_edit_" + comfyui_bridge.content_key(
-                            current_image, workflow_path, preset, edit_prompt,
+                            current_image, workflow_path, preset, edit_prompt, mask_path or "",
                         )[:20] + ".png"
                     )
 
@@ -1715,6 +1975,11 @@ def _scene_editor(p: jobs.Project, plan: planner.CinematicPlan, i: int, running:
                             str(project.settings.get("comfyui_url", "")), preset, workflow_path,
                             Path(current_image), edit_prompt, target, should_cancel=event.is_set,
                             allow_remote=bool(project.settings.get("allow_remote_comfy", False)),
+                            mask_image=Path(mask_path) if mask_path and Path(mask_path).is_file() else None,
+                        )
+                        advanced_features.create_edit_version(
+                            project, sc.id, Path(current_image), "keyframe_inpaint", edit_prompt,
+                            output=target, mask_path=Path(mask_path) if mask_path else None,
                         )
                         with project.lock:
                             project.state(sc.id)["locked_image"] = str(result)
@@ -1765,6 +2030,11 @@ def _scene_editor(p: jobs.Project, plan: planner.CinematicPlan, i: int, running:
                 sc.movement_direction = movement_direction
                 sc.opening_frame = opening_frame
                 sc.ending_frame = ending_frame
+                sc.screenplay_heading, sc.subtext = screenplay_heading, subtext
+                sc.dramatic_pause_sec = float(dramatic_pause)
+                sc.continuity_mode, sc.eyeline_direction = continuity_mode, eyeline
+                sc.world_state_tags = [value.strip() for value in world_state_tags.split(",") if value.strip()]
+                sc.world_state_clears = [value.strip() for value in world_state_clears.split(",") if value.strip()]
                 sc.required_references = required_references
                 sc.dialogue = planner.Scene(dialogue=dialogue).dialogue
                 sc.image_prompt, sc.negative_prompt, sc.stock_query, sc.video_prompt = image_prompt, negative, stock_q, video_prompt
@@ -1776,6 +2046,9 @@ def _scene_editor(p: jobs.Project, plan: planner.CinematicPlan, i: int, running:
                 sc.camera_move, sc.shot_type, sc.camera_angle, sc.lighting = cam, shot, angle, light
                 sc.atmosphere, sc.color_grade, sc.animation, sc.transition = atmo, grade, anim, trans
                 sc.music_cue, sc.sfx, sc.ambience, sc.overlay_kind, sc.overlay_text = cue, sfx, amb, okind, overlay
+                sc.acoustic_space = acoustic_space
+                sc.audio_lead_in_sec, sc.audio_trail_out_sec = audio_lead_in, audio_trail_out
+                sc.room_tone_db, sc.stereo_pan = room_tone_db, stereo_pan
                 if upl is not None:
                     st_["upload"] = _save_upload(p, upl, f"scenes/{sc.id}", f"upload_{int(time.time())}")
                     sc.source = "upload"
@@ -1871,6 +2144,40 @@ def _scene_editor(p: jobs.Project, plan: planner.CinematicPlan, i: int, running:
                 plan.scenes.pop(i)
                 p.set_plan(plan); p.save(); st.rerun()  # noqa: E702
             _video_generation_panel(p, sc, running)
+            _scene_foley_panel(p, sc, running)
+
+
+def _scene_foley_panel(p: jobs.Project, scene: planner.Scene, running: bool) -> None:
+    state = p.state(scene.id)
+    with st.expander("🔊 Clip-synced Foley", expanded=False):
+        clip = next(
+            (Path(raw) for raw in (
+                state.get("clip"), state.get("hero_clip"), scene.hero_clip, state.get("flow_manual_clip")
+            ) if raw and Path(raw).is_file()),
+            None,
+        )
+        if clip:
+            st.caption(f"Source clip: {clip.name}")
+        else:
+            st.info("Render this scene or attach a hero clip before generating synchronized Foley.")
+        if not config.secret("MMAUDIO_URL"):
+            st.caption("Configure MMAUDIO_URL to an explicitly enabled loopback service.")
+        if st.button(
+            "Generate Synced Foley SFX",
+            key=f"tf_{p.id}_{scene.id}_synced_foley",
+            disabled=running or clip is None or not config.secret("MMAUDIO_URL"),
+        ):
+            if jobs.MANAGER.start_task(
+                p, "scene_foley",
+                lambda project, _event, sid=scene.id: jobs.generate_scene_foley(project, sid, project.log),
+            ):
+                st.session_state[f"tf_was_running_{p.id}"] = True
+                st.rerun()
+            st.warning("Another background job is already running.")
+        stem = state.get("synced_foley_path")
+        if stem and Path(stem).is_file():
+            st.audio(stem)
+            st.caption("This cached stem is mixed beneath dialogue and music on the next render.")
 
 
 def _visual_bible_panel(p: jobs.Project, running: bool) -> None:
@@ -1878,6 +2185,38 @@ def _visual_bible_panel(p: jobs.Project, running: bool) -> None:
     st.markdown("#### 🎨 Generate & Lock Visual Bible")
     st.caption("Set one visual mode, locked style prefix, negative prompt, and project seed. Generate a master style "
                "reference and character sheets, review them, then approve before batch scene images use them.")
+    with st.expander("🧑 Optional face-identity QA & deterministic retry gate", expanded=False):
+        setting(
+            p, "face_identity_qa", "toggle", "Verify generated faces against local Character Bible references",
+            help="Uses InsightFace Buffalo_L only when installed locally with weights already present; no model downloads.",
+        )
+        if p.settings.get("face_identity_qa", False):
+            id_col, retry_col = st.columns(2)
+            with id_col:
+                setting(p, "min_face_similarity", "slider", "Minimum cosine similarity",
+                        min_value=0.0, max_value=1.0, step=0.01)
+            with retry_col:
+                setting(p, "max_identity_retries", "slider", "Deterministic rerolls", min_value=0,
+                        max_value=5, step=1)
+            status = jobs.quality.face_identity_status(True)
+            (st.success if status["available"] else st.info)(f"{status['state']}: {status['detail']}")
+        setting(
+            p, "vision_critic_qa", "toggle", "Opt in to local Ollama Vision Critic QA",
+            help="Sends scene stills only to the loopback Ollama service and uses already-installed vision models.",
+        )
+        if p.settings.get("vision_critic_qa", False):
+            try:
+                local_models = audio.local_ai.ollama_installed_models()
+                if local_models:
+                    options = local_models
+                    setting(
+                        p, "ollama_vision_model", "select", "Installed Ollama vision model",
+                        options=options,
+                    )
+                else:
+                    st.info("No Ollama models are installed locally; install one yourself before opting in.")
+            except (OSError, RuntimeError, ValueError) as exc:
+                st.info(f"Local Vision Critic unavailable: {exc}")
     revision = f"{p.data.get('rev', 0)}_{p.data.get('visualBibleRevision', 0)}"
     modes = ["stylized_3d", "stylized_2d", "cinematic_doc"]
     mode_labels = {"stylized_3d": "Stylized 3D", "stylized_2d": "Stylized 2D",
@@ -2234,6 +2573,10 @@ def _video_generation_panel(p: jobs.Project, scene: planner.Scene, running: bool
             disabled=running or not (current_scene_clip and Path(current_scene_clip).is_file()),
         )
         requested_reference_types = set(selected_story_refs)
+        continuity_frame = state.get("continuity_first_frame", "")
+        if (scene.continuity_mode == "extend" and continuity_frame
+                and Path(continuity_frame).is_file()):
+            requested_reference_types.add("first_frame")
         if first_upload or mode in (
             video_generation.GenerationMode.IMAGE_TO_VIDEO,
             video_generation.GenerationMode.FIRST_FRAME,
@@ -2398,7 +2741,8 @@ def _video_generation_panel(p: jobs.Project, scene: planner.Scene, running: bool
                 first = save_ref(first_upload, "first")
                 if first is None:
                     continuity_frame = state.get("continuity_first_frame", "")
-                    if continuity_frame and Path(continuity_frame).is_file():
+                    if (scene.continuity_mode == "extend" and continuity_frame
+                            and Path(continuity_frame).is_file()):
                         first = Path(continuity_frame)
                 last = save_ref(last_upload, "last")
                 chars = list(selected_story_refs.get("character", [])) + [
@@ -2603,11 +2947,88 @@ def _hero_clips_panel(p: jobs.Project, running: bool) -> None:
                     st.rerun()
                 except Exception as exc:  # noqa: BLE001
                     st.error(f"Hero clip import failed: {exc}")
+            scene_id = str(item.get("scene_id") or "")
+            scene = next((scene for scene in p.plan.scenes if scene.id == scene_id), None)
+            if scene and scene.source == "flow_manual":
+                if st.button(
+                    "Export paired free keyframes + manual Flow pack",
+                    key=f"tf_{p.id}_flow_pack_{scene_id}", disabled=running,
+                ):
+                    if jobs.MANAGER.start_task(
+                        p, "flow_manual_pack",
+                        lambda project, _event, sid=scene_id:
+                        jobs.export_flow_manual_pack(
+                            project,
+                            next(value for value in project.plan.scenes if value.id == sid),
+                            project.log,
+                        ),
+                    ):
+                        st.session_state[f"tf_was_running_{p.id}"] = True
+                        st.rerun()
+                    st.warning("Another background job is already running for this project.")
+                pack_path = p.state(scene_id).get("flow_pack", "")
+                if pack_path and Path(pack_path).is_file():
+                    st.caption(f"Manual Flow pack ready: {Path(pack_path).name} · browser automation is never used.")
+                    st.download_button(
+                        "Download manual Flow pack",
+                        data=Path(pack_path).read_bytes(),
+                        file_name=Path(pack_path).name,
+                        mime="application/json",
+                        key=f"tf_{p.id}_flow_pack_download_{scene_id}",
+                        disabled=running,
+                    )
             clip = item.get("hero_clip")
             if clip and Path(clip).is_file():
                 st.video(clip)
-                scene_id = str(item.get("scene_id") or "")
-                scene = next((scene for scene in p.plan.scenes if scene.id == scene_id), None)
+                picker_key = f"tf_{p.id}_frame_candidates_{scene_id}"
+                if st.button(
+                    "Find frames in the final 2 seconds",
+                    key=f"tf_{p.id}_frame_scan_{scene_id}", disabled=running,
+                ):
+                    try:
+                        candidates = jobs.extract_frame_candidates(
+                            Path(clip), p.scene_dir(scene_id) / "frame_picker",
+                            last_seconds=2.0, stride_frames=5,
+                        )
+                        st.session_state[picker_key] = candidates
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        st.error(f"Could not extract candidate frames: {exc}")
+                candidates = st.session_state.get(picker_key) or []
+                if candidates:
+                    best_index = max(range(len(candidates)), key=lambda idx: candidates[idx]["sharpness"])
+                    selected_candidate_index = st.selectbox(
+                        "Candidate frame · sharpness score",
+                        list(range(len(candidates))),
+                        index=best_index,
+                        format_func=lambda value: (
+                            f"{candidates[value]['timestamp']:.3f}s · "
+                            f"sharpness {candidates[value]['sharpness']:.1f}"
+                        ),
+                        key=f"tf_{p.id}_frame_pick_{scene_id}", disabled=running,
+                    )
+                    candidate = candidates[selected_candidate_index]
+                    st.image(candidate["path"], caption="Preview · brightest sharpness score is preselected")
+                    scene_position = next(
+                        (pos for pos, current in enumerate(p.plan.scenes) if current.id == scene_id), -1,
+                    )
+                    next_scene = p.plan.scenes[scene_position + 1] if 0 <= scene_position < len(p.plan.scenes) - 1 else None
+                    if next_scene is None:
+                        st.caption("Add a following scene to use this as its locked first-frame reference.")
+                    elif st.button(
+                        f"Use frame for Scene {scene_position + 2} · trim before extend",
+                        key=f"tf_{p.id}_frame_apply_{scene_id}", disabled=running,
+                    ):
+                        try:
+                            result = filmmaking.use_trimmed_frame_as_continuity(
+                                p, scene_id, next_scene.id, candidate,
+                            )
+                            st.success(
+                                f"Locked {Path(result['first_frame']).name}; active clip is the trimmed derivative. "
+                                "The original source clip is preserved."
+                            )
+                            st.rerun()
+                        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+                            st.error(f"Could not apply the trim-before-extend frame: {exc}")
                 if scene and p.settings.get("comfyui_lipsync_workflow_json"):
                     preset = p.settings.get("comfyui_lipsync_preset", "musetalk_lipsync")
                     lip_key = comfyui_bridge.content_key(
@@ -2710,6 +3131,66 @@ def _film_director_panel(p: jobs.Project, running: bool) -> None:
             key=f"tf_{p.id}_director_text_ai_consent",
             disabled=running,
         )
+        audit_scene = next((scene for scene in plan.scenes if scene.id == selected_scene_id), None)
+        if st.button(
+            "Audit narration against visible action",
+            key=f"tf_{p.id}_show_dont_tell_audit",
+            disabled=running or not text_ai_consent or not (audit_scene and audit_scene.narration.strip()),
+        ):
+            if jobs.MANAGER.start_task(
+                p, "show_dont_tell_audit",
+                lambda project, _event, sid=selected_scene_id:
+                filmmaking.propose_show_dont_tell_audit(project, sid, project.log),
+            ):
+                st.session_state[f"tf_was_running_{p.id}"] = True
+                st.rerun()
+            st.warning("Another background job is already running for this project.")
+        st.caption("This review may send the selected scene text to your configured text-AI provider. "
+                   "Suggestions never alter narration until you explicitly approve them.")
+        audit = (p.data.get("film_director") or {}).get("show_dont_tell") or {}
+        if audit:
+            st.markdown(f"**Show-Don't-Tell audit** · {audit.get('model', 'text model')} · {audit.get('status', 'pending')}")
+            selected_audit_findings = []
+            selected_visual_audit_findings = []
+            for finding in audit.get("findings", []):
+                with st.container(border=True):
+                    choose = st.checkbox(
+                        f"Approve tighter narration: {finding.get('rationale', 'Redundant visible description')}",
+                        value=False,
+                        key=f"tf_{p.id}_showdonttell_{finding.get('id')}",
+                        disabled=running or finding.get("status") == "approved",
+                    )
+                    st.caption("Visible overlap: " + ", ".join(finding.get("visible_overlap", [])))
+                    st.markdown("**Proposed narration**")
+                    st.write(finding.get("replacement_narration", ""))
+                    if finding.get("visual_action_alternative"):
+                        st.markdown("**Optional visual/action alternative**")
+                        st.write(finding["visual_action_alternative"])
+                        apply_visual = st.checkbox(
+                            "Apply this visual/action alternative too",
+                            value=False,
+                            key=f"tf_{p.id}_showdonttell_visual_{finding.get('id')}",
+                            disabled=running or finding.get("status") == "approved" or not choose,
+                        )
+                        if apply_visual:
+                            selected_visual_audit_findings.append(str(finding.get("id", "")))
+                    if choose:
+                        selected_audit_findings.append(str(finding.get("id", "")))
+            if not audit.get("findings"):
+                st.success("No redundant narration was identified for this scene.")
+            if st.button(
+                "Approve selected narration edits",
+                key=f"tf_{p.id}_showdonttell_approve",
+                disabled=running or not selected_audit_findings,
+            ):
+                try:
+                    count = filmmaking.approve_show_dont_tell(
+                        p, selected_audit_findings, selected_visual_audit_findings,
+                    )
+                    _flash(f"Applied {count} manually approved narration edit(s)")
+                    st.rerun()
+                except (TypeError, ValueError) as exc:
+                    st.error(f"Could not approve narration edits: {exc}")
         if st.button(
             "Draft Director actions",
             key=f"tf_{p.id}_director_draft",
@@ -2859,6 +3340,25 @@ def page_storyboard() -> None:
     c2.metric("Scenes", n)
     c3.metric("Est. runtime", _fmt_time(_est_runtime(p, plan)))
     c4.metric("Rendered", f"{done}/{n}")
+    if p.settings.get("production_mode") == "cinema_screenplay":
+        tier_counts = {tier: sum(1 for scene in plan.scenes if scene.shot_tier == tier) for tier in (1, 2, 3)}
+        st.caption(
+            "Cinema Screenplay $0 routing · "
+            f"Tier 1 hero {tier_counts[1]} (~30%) · Tier 2 atmosphere {tier_counts[2]} (~45%) · "
+            f"Tier 3 inserts {tier_counts[3]} (~25%). Tier 1 uses local ComfyUI when configured, otherwise a manual Flow pack."
+        )
+        if st.button(
+            "Rebalance $0 shot tiers",
+            key=f"tf_{p.id}_rebalance_shot_tiers",
+            disabled=running,
+        ):
+            tier_counts = filmmaking.assign_shot_tiers(plan, p.settings)
+            p.set_plan(plan)
+            p.save()
+            _flash("Rebalanced local/manual shot tiers: " + ", ".join(
+                f"Tier {tier} {count}" for tier, count in tier_counts.items()
+            ))
+            st.rerun()
     _alignment_beats_panel(p)
     _visual_bible_panel(p, running)
     _film_director_panel(p, running)
@@ -3485,6 +3985,7 @@ def page_timeline() -> None:
         rows.append({"#": i + 1, "Title": sc.title, "Source": sc.source, "Video engine": video_source,
                      "Motion preset": motion_preset, "Min sec": sc.duration,
                      "Camera": sc.camera_move, "Shot": sc.shot_type, "Transition": sc.transition,
+                     "J-cut (s)": sc.audio_lead_in_sec, "L-cut (s)": sc.audio_trail_out_sec,
                      "Atmosphere": sc.atmosphere, "Music cue": sc.music_cue or "", "SFX": sc.sfx, "Ambience": sc.ambience,
                      "Status": p.state(sc.id).get("status", "pending")})
     df = pd.DataFrame(rows)
@@ -3497,6 +3998,8 @@ def page_timeline() -> None:
         "Camera": st.column_config.SelectboxColumn(options=list(cinema.CAMERA_MOVES)),
         "Shot": st.column_config.SelectboxColumn(options=cinema.SHOT_TYPES),
         "Transition": st.column_config.SelectboxColumn(options=list(cinema.TRANSITIONS)),
+        "J-cut (s)": st.column_config.NumberColumn(min_value=0.0, max_value=2.0, step=0.05),
+        "L-cut (s)": st.column_config.NumberColumn(min_value=0.0, max_value=3.0, step=0.05),
         "Atmosphere": st.column_config.SelectboxColumn(options=list(cinema.ATMOSPHERES)),
         "Music cue": st.column_config.SelectboxColumn(options=["", "calm", "build", "tension", "climax", "resolve", "silence"]),
         "SFX": st.column_config.SelectboxColumn(options=cinema.SFX),
@@ -3511,6 +4014,8 @@ def page_timeline() -> None:
             sc.title, sc.source, sc.duration = str(row["Title"]), str(row["Source"]), float(row["Min sec"])
             sc.video_source, sc.motion_preset = str(row["Video engine"]), str(row["Motion preset"])
             sc.camera_move, sc.shot_type, sc.transition = row["Camera"], row["Shot"], row["Transition"]
+            sc.audio_lead_in_sec = float(row["J-cut (s)"])
+            sc.audio_trail_out_sec = float(row["L-cut (s)"])
             sc.atmosphere, sc.music_cue, sc.sfx, sc.ambience = row["Atmosphere"], row["Music cue"] or "", row["SFX"], row["Ambience"]
         p.set_plan(plan)
         p.save()
@@ -3529,6 +4034,18 @@ def page_timeline() -> None:
         _display_brand_badge(p.settings.get("channel_name", ""), p.settings.get("channel_logo_path"))
 
     st.markdown("#### 🎨 Cinematic look (whole film)")
+    look1, look2 = st.columns(2)
+    with look1:
+        setting(
+            p, "color_match_strength", "slider", "Cross-shot CIE Lab color match",
+            min_value=0.0, max_value=1.0, step=0.05,
+            help="Reinhard-matches each source to the Visual Bible master reference (0.45 is a subtle default).",
+        )
+    with look2:
+        setting(
+            p, "film_emulation", "toggle", "Enable film emulation",
+            help="Luminance-weighted grain and warm red-orange highlight halation.",
+        )
     c1, c2, c3 = st.columns(3)
     with c1:
         setting(p, "grade", "select", "Colour grade", options=[""] + list(cinema.GRADES),
@@ -4047,8 +4564,50 @@ def page_audio() -> None:
         setting(p, "ambience_on", "toggle", "Scene ambience (rain, city, wind…)")
         setting(p, "sfx_on", "toggle", "Scene sound effects (whoosh, impact…)")
         setting(p, "local_foley", "toggle", "Optional local MMAudio foley generation")
-        if s.get("local_foley") and not config.secret("MMAUDIO_URL"):
+        setting(
+            p, "auto_synced_foley", "toggle", "Batch-generate clip-synced Foley for every scene",
+            help="Sends scene clips and prompts only to your explicitly configured loopback MMAUDIO_URL service.",
+        )
+        if (s.get("local_foley") or s.get("auto_synced_foley")) and not config.secret("MMAUDIO_URL"):
             st.warning("MMAUDIO_URL is not configured; rendering will use built-in sound effects.")
+    audio_plan = p.plan
+    if audio_plan and audio_plan.scenes:
+        st.markdown("#### 🎚️ Per-scene edit and acoustic space")
+        st.caption("Use 0 dB room tone for the subtle automatic bed. J-cuts are clamped to avoid prior dialogue.")
+        import pandas as pd
+        scene_audio_rows = [{
+            "Scene": scene.title or f"Scene {index + 1}",
+            "J-cut (s)": scene.audio_lead_in_sec,
+            "L-cut (s)": scene.audio_trail_out_sec,
+            "Room tone (dB)": scene.room_tone_db,
+            "Pan": scene.stereo_pan,
+            "Acoustic space": scene.acoustic_space,
+        } for index, scene in enumerate(audio_plan.scenes)]
+        edited_scene_audio = st.data_editor(
+            pd.DataFrame(scene_audio_rows),
+            column_config={
+                "Scene": st.column_config.TextColumn(disabled=True),
+                "J-cut (s)": st.column_config.NumberColumn(min_value=0.0, max_value=2.0, step=0.05),
+                "L-cut (s)": st.column_config.NumberColumn(min_value=0.0, max_value=3.0, step=0.05),
+                "Room tone (dB)": st.column_config.NumberColumn(min_value=-80.0, max_value=0.0, step=1.0),
+                "Pan": st.column_config.NumberColumn(min_value=-1.0, max_value=1.0, step=0.05),
+                "Acoustic space": st.column_config.SelectboxColumn(
+                    options=["auto"] + list(audio.ACOUSTIC_SPACES),
+                ),
+            },
+            hide_index=True, width="stretch", disabled=running,
+            key=f"tf_{p.id}_scene_audio_{p.data.get('rev', 0)}",
+        )
+        if st.button("Apply scene audio edits", disabled=running, key=f"tf_{p.id}_apply_scene_audio"):
+            for scene, (_, row) in zip(audio_plan.scenes, edited_scene_audio.iterrows()):
+                scene.audio_lead_in_sec = float(row["J-cut (s)"])
+                scene.audio_trail_out_sec = float(row["L-cut (s)"])
+                scene.room_tone_db = float(row["Room tone (dB)"])
+                scene.stereo_pan = float(row["Pan"])
+                scene.acoustic_space = str(row["Acoustic space"])
+            p.set_plan(audio_plan)
+            p.save()
+            st.success("Per-scene audio edits saved.")
     st.markdown("#### 🔈 Sound library preview")
     a1, a2 = st.columns(2)
     amb = a1.selectbox("Ambience", [a for a in cinema.AMBIENCES if a != "none"], key="tf_amb_prev")
@@ -4434,6 +4993,13 @@ def page_render() -> None:
                 min_value=1, max_value=4, step=1,
                 help="Concurrent scene-render processes; automatically capped by available CPU and RAM.")
     st.markdown("#### 🧪 Optional Vulkan post-processing")
+    finish_status = render.neural_finish_status()
+    st.caption(
+        "Local tools · "
+        f"RIFE: {'available' if finish_status['rife']['available'] else 'not installed'} · "
+        f"Real-ESRGAN: {'available' if finish_status['realesrgan']['available'] else 'not installed'} · "
+        f"CodeFormer: {'available' if finish_status['codeformer']['available'] else 'not configured'}."
+    )
     vulkan_col, interpolation_col = st.columns(2)
     with vulkan_col:
         setting(p, "vulkan_upscale", "toggle", "Real-ESRGAN Vulkan x4 upscaling",
@@ -4443,6 +5009,23 @@ def page_render() -> None:
                 options=["none", "rife-2x", "rife-4x"],
                 format_func=lambda value: {"none": "Off", "rife-2x": "2×", "rife-4x": "4×"}[value],
                 help="Requires rife-ncnn-vulkan. Missing tools retain the normal FFmpeg frame-rate conversion.")
+    neural_blur_col, codeformer_col = st.columns(2)
+    with neural_blur_col:
+        setting(
+            p, "neural_motion_blur", "toggle", "Subtle 180° shutter optical-flow blur",
+            help="Uses local OpenCV optical flow in the isolated worker; source clips remain untouched.",
+        )
+    with codeformer_col:
+        setting(
+            p, "codeformer_restoration", "toggle", "Optional local CodeFormer face restoration",
+            help="Requires CODEFORMER_EXECUTABLE and locally installed weights; it never downloads models.",
+        )
+        if s.get("codeformer_restoration"):
+            setting(p, "codeformer_fidelity", "slider", "CodeFormer fidelity",
+                    min_value=0.55, max_value=0.70, step=0.01,
+                    help="Capped to 0.55–0.70 to limit plastic-looking skin.")
+            if not finish_status["codeformer"]["available"]:
+                st.warning(finish_status["codeformer"]["detail"])
     f1, f2 = st.columns(2)
     with f1:
         setting(p, "fade_in", "slider", "Fade in from black (s)", min_value=0.0, max_value=3.0, step=0.1)
@@ -5060,18 +5643,182 @@ def page_providers() -> None:
         st.warning("POLLINATIONS_API_KEY has a pk_ publishable prefix. Image requests require a secret sk_ key and will return HTTP 401.")
     if config.pollinations_key_kind() == "unknown" and config.pollinations_key():
         st.warning("Pollinations key prefix is not recognized. Authenticated image requests require an sk_ secret key.")
-    comfy_url = config.comfyui_url()
+    provider_project = _project()
+    comfy_url = (
+        str(provider_project.settings.get("comfyui_url") or config.comfyui_url())
+        if provider_project else config.comfyui_url()
+    )
     workflow_path = config.comfyui_workflow_path()
     st.markdown("#### 🧩 Optional local ComfyUI")
     st.caption(f"Configured endpoint: {comfy_url or 'invalid URL'} · workflow: "
                f"{workflow_path or 'not configured'}. When ComfyUI is not used or unavailable, use the built-in "
                "DepthFlow CPU/GPU and FFmpeg motion fallback chain.")
+    if provider_project:
+        remote_opt_in = setting(
+            provider_project, "comfyui_remote", "toggle",
+            "Explicitly enable remote ComfyUI (only after reviewing its cost and privacy)",
+            help="Remote requests are blocked unless this is checked. The $0 notebook label is an operator estimate, not a cost guarantee.",
+        )
+        endpoint = st.text_input(
+            "ComfyUI endpoint URL", value=comfy_url,
+            key=f"tf_{provider_project.id}_comfyui_endpoint",
+            help="Use a loopback URL for local ComfyUI. Remote Quick Tunnels must be HTTPS trycloudflare.com URLs.",
+        )
+        if st.button("Save and validate ComfyUI endpoint", key="tf_comfy_save_endpoint"):
+            try:
+                parsed_endpoint = comfyui_bridge.validate_endpoint(endpoint, remote_opt_in)
+                host = urlparse(parsed_endpoint).hostname or ""
+                if host not in ("localhost", "127.0.0.1", "::1"):
+                    parsed_endpoint = comfyui_bridge.validate_quick_tunnel_url(parsed_endpoint, remote_opt_in)
+                provider_project.settings["comfyui_url"] = parsed_endpoint
+                provider_project.save()
+                st.success("ComfyUI endpoint saved. No generation request was submitted.")
+                comfy_url = parsed_endpoint
+            except ValueError as exc:
+                st.error(str(exc))
+        uploaded_workflow = st.file_uploader(
+            "Exported ComfyUI identity/image workflow (.json)", type=["json"],
+            key=f"tf_{provider_project.id}_comfy_identity_workflow",
+        )
+        if uploaded_workflow is not None and st.button(
+            "Save identity workflow", key=f"tf_{provider_project.id}_comfy_save_identity_workflow",
+        ):
+            try:
+                if uploaded_workflow.size > 2 * 1024 * 1024:
+                    raise ValueError("Workflow JSON must be 2 MiB or smaller.")
+                workflow_data = json.loads(uploaded_workflow.getvalue().decode("utf-8"))
+                if not isinstance(workflow_data, dict) or not workflow_data:
+                    raise ValueError("Workflow JSON must contain a non-empty exported workflow object.")
+                workflow_dir = provider_project.dir / "comfy_workflows"
+                workflow_dir.mkdir(parents=True, exist_ok=True)
+                workflow_target = workflow_dir / "identity_workflow.json"
+                temporary_workflow = workflow_target.with_name(workflow_target.name + ".tmp")
+                temporary_workflow.write_text(json.dumps(workflow_data), encoding="utf-8")
+                temporary_workflow.replace(workflow_target)
+                provider_project.settings["comfyui_image_workflow_json"] = str(workflow_target)
+                provider_project.save()
+                st.success("Identity workflow saved locally. Custom nodes and model weights are not installed automatically.")
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                st.error(f"Could not save ComfyUI workflow: {exc}")
+        image_presets = comfyui_bridge.preset_labels("image")
+        catalog_status = comfyui_bridge.validate_preset_catalog()
+        if catalog_status["status"] == "ready":
+            st.caption(
+                f"Preset catalog: {catalog_status['presets']} definitions validated locally. "
+                "Active server node/model compatibility is checked only when requested below."
+            )
+        else:
+            st.warning("Preset catalog validation issues: " + "; ".join(catalog_status["issues"]))
+        parsed_comfy = urlparse(comfy_url) if comfy_url else None
+        is_local_endpoint = bool(
+            parsed_comfy and parsed_comfy.hostname in ("localhost", "127.0.0.1", "::1")
+        )
+        if is_local_endpoint:
+            capability_cache_key = f"tf_{provider_project.id}_local_comfy_capabilities"
+            cached_capability = st.session_state.get(capability_cache_key) or {}
+            if (cached_capability.get("url") != comfy_url
+                    or time.time() - float(cached_capability.get("checked_at", 0)) > 60):
+                try:
+                    workflow_value = str(provider_project.settings.get("comfyui_image_workflow_json", ""))
+                    workflow_file = Path(workflow_value) if workflow_value and Path(workflow_value).is_file() else None
+                    report = comfyui_bridge.discover_preset_capabilities(
+                        comfy_url, workflow_file,
+                        allow_remote=False, timeout=2,
+                    )
+                    cached_capability = {
+                        "url": comfy_url, "checked_at": time.time(), "report": report, "error": "",
+                    }
+                except (OSError, RuntimeError, ValueError) as exc:
+                    cached_capability = {
+                        "url": comfy_url, "checked_at": time.time(), "report": {}, "error": str(exc),
+                    }
+                st.session_state[capability_cache_key] = cached_capability
+            if cached_capability.get("report"):
+                st.caption("Local ComfyUI capabilities were checked on Providers page load.")
+                st.dataframe([
+                    {
+                        "Preset": result["label"],
+                        "Runnable with loaded workflow": result["runnable"],
+                        "Missing server nodes": ", ".join(result["missing_nodes"]),
+                        "Stale model choices": "; ".join(result["stale_models"]),
+                    }
+                    for result in cached_capability["report"].values()
+                ], hide_index=True, width="stretch")
+            elif cached_capability.get("error"):
+                st.caption("Local ComfyUI capability probe unavailable; built-in rendering is unaffected. "
+                           + cached_capability["error"])
+        if image_presets:
+            setting(
+                provider_project, "comfyui_image_preset", "select", "Identity / image workflow preset",
+                options=list(image_presets),
+                format_func=lambda value: image_presets[value],
+            )
+        if st.button(
+            "Inspect active ComfyUI nodes and model choices",
+            key=f"tf_{provider_project.id}_comfy_capabilities",
+            disabled=not comfy_url,
+            help="Makes an explicit request to /object_info; remote endpoints still require the opt-in above.",
+        ):
+            try:
+                selected_preset = str(provider_project.settings.get("comfyui_image_preset", ""))
+                candidate_workflow = str(provider_project.settings.get("comfyui_image_workflow_json", ""))
+                workflow_file = (
+                    Path(candidate_workflow)
+                    if candidate_workflow and Path(candidate_workflow).is_file() else None
+                )
+                capabilities = comfyui_bridge.discover_preset_capabilities(
+                    comfy_url, workflow_file,
+                    allow_remote=remote_opt_in,
+                )
+                st.dataframe([
+                    {
+                        "Preset": result["label"],
+                        "Runnable with loaded workflow": result["runnable"],
+                        "Missing server nodes": ", ".join(result["missing_nodes"]),
+                        "Missing workflow nodes": ", ".join(result["missing_workflow_nodes"]),
+                        "Stale model choices": "; ".join(result["stale_models"]),
+                        "Model weights": ", ".join(result["model_requirements"]),
+                    }
+                    for result in capabilities.values()
+                ], hide_index=True, width="stretch")
+                capability = capabilities.get(selected_preset, {})
+                if capability.get("runnable"):
+                    st.success("Selected workflow nodes and model choices are compatible with this server.")
+                else:
+                    st.warning("Preset is not currently runnable. Review missing nodes, stale choices, and manual model requirements above.")
+            except (OSError, RuntimeError, ValueError) as exc:
+                st.error(f"ComfyUI capability inspection failed: {exc}")
+        notebook_bytes = json.dumps(
+            comfyui_bridge.cloud_gpu_worker_notebook(), indent=2, ensure_ascii=False,
+        ).encode("utf-8")
+        st.download_button(
+            "⬇️ Download Free Cloud GPU Worker notebook (.ipynb)",
+            notebook_bytes,
+            file_name="tubeforge-free-comfyui-worker.ipynb",
+            mime="application/x-ipynb+json",
+            key=f"tf_{provider_project.id}_download_gpu_worker",
+            help="Notebook starts ComfyUI and Cloudflare Quick Tunnel; it does not fetch model weights or submit generation jobs.",
+        )
     if st.button("Check ComfyUI connection", key="tf_comfy_check"):
         try:
-            response = http.request("comfyui", "GET", f"{comfy_url}/system_stats", timeout=4, retries=0)
+            remote_opt_in = bool(provider_project and provider_project.settings.get("comfyui_remote", False))
+            endpoint = comfyui_bridge.validate_endpoint(comfy_url, remote_opt_in)
+            response = http.request("comfyui", "GET", f"{endpoint}/system_stats", timeout=4, retries=0)
             st.success(f"ComfyUI responded (HTTP {response.status_code}).")
-        except Exception as exc:  # noqa: BLE001
+        except (OSError, RuntimeError, ValueError) as exc:
             st.warning(f"ComfyUI unavailable; local DepthFlow / FFmpeg remains available: {exc}")
+    st.markdown("#### 🧠 Optional local neural finish tools")
+    neural_status = render.neural_finish_status()
+    st.dataframe([
+        {"Tool": label, "Status": "Available" if status["available"] else "Not installed",
+         "Details": status.get("path") or status.get("detail", "")}
+        for label, status in (
+            ("RIFE frame interpolation", neural_status["rife"]),
+            ("Real-ESRGAN upscaling", neural_status["realesrgan"]),
+            ("CodeFormer face restoration", neural_status["codeformer"]),
+        )
+    ], hide_index=True, width="stretch")
+    st.caption("Optional weights and binaries are never downloaded by TubeForge. Install them yourself from sources you trust.")
     st.markdown("#### 🎞️ Local motion engines")
     motion_status = render.motion_engine_status()
     engine_labels = {
