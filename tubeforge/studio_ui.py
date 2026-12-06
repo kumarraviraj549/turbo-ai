@@ -673,8 +673,6 @@ def page_create() -> None:
     if p and p.settings.get("production_mode", "youtube_narrated") != production_mode:
         p.settings["production_mode"] = production_mode
         p.save()
-    elif not p:
-        st.session_state["tf_production_mode_new"] = production_mode
     with st.container(border=True):
         beginner_idea_key = f"tf_beginner_idea_{_pid() or 'new'}"
         if beginner_idea_key not in st.session_state:
