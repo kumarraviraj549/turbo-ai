@@ -326,7 +326,10 @@ def analyze_audio(path: Path) -> Dict[str, Any]:
     mono = samples.mean(axis=1)
     rms_db = float(20 * math.log10(max(1e-9, np.sqrt(np.mean(mono * mono)))))
     peak = float(np.max(np.abs(samples)))
-    short_rms = np.sqrt(np.mean(mono.reshape(-1, max(1, mono.size // 100)) ** 2, axis=1))
+    short_rms = np.array([
+        np.sqrt(np.mean(chunk * chunk))
+        for chunk in np.array_split(mono, min(100, mono.size))
+    ])
     dynamic_range_db = float(20 * math.log10(max(short_rms.max(), 1e-9)) -
                              20 * math.log10(max(short_rms.min(), 1e-9)))
     frequencies = np.abs(np.fft.rfft(mono[:min(mono.size, audio.SR * 30)]))

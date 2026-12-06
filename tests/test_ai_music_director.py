@@ -3,6 +3,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import numpy as np
+
 from tubeforge import ai_music_director, jobs, planner
 
 
@@ -107,6 +109,16 @@ class AIMusicDirectorTests(unittest.TestCase):
             report = ai_music_director.analyze_mastering(Path("missing.wav"))
             self.assertEqual(report["status"], "review")
             self.assertGreaterEqual(len(report["issues"]), 3)
+
+    def test_audio_analysis_handles_sample_count_not_divisible_by_100(self):
+        samples = np.ones((1001, 2), dtype=np.float32)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "audio.wav"
+            path.write_bytes(b"audio")
+            with patch.object(ai_music_director.audio, "decode", return_value=samples):
+                result = ai_music_director.analyze_audio(path)
+
+        self.assertEqual(result["dynamic_range_db"], 0.0)
 
 
 if __name__ == "__main__":
