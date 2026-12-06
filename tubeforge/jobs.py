@@ -2219,7 +2219,7 @@ def render_spec(p: Project, sc: planner.Scene, idx: int, kind: str, src: Path, c
     environment_description = sc.environment
     if p.plan:
         environment_description = next(
-            (f"{environment.name} {environment.description}" for environment in p.plan.environments
+            (f"{environment.name} {environment.visual_description()}" for environment in p.plan.environments
              if environment.name.casefold() == sc.environment.casefold()),
             environment_description,
         )
@@ -3074,7 +3074,7 @@ def assemble_film(p: Project, ev: threading.Event) -> None:
                 env_description = sc.environment
                 if plan:
                     env_description = next(
-                        (f"{environment.name} {environment.description}"
+                        (f"{environment.name} {environment.visual_description()}"
                          for environment in plan.environments
                          if environment.name.casefold() == sc.environment.casefold()),
                         env_description,

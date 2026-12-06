@@ -113,6 +113,31 @@ class CinemaMasteringTests(unittest.TestCase):
             with jobs._OPEN_LOCK:
                 jobs._OPEN.pop(project_id, None)
 
+    def test_render_spec_uses_environment_visual_description_for_acoustics(self):
+        project_id = f"environment-spec-{uuid.uuid4().hex[:8]}"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            scene = planner.Scene(
+                id="scene", title="Inside the heart", environment="Heart chamber", duration=4,
+            )
+            plan = planner.CinematicPlan(
+                environments=[planner.Environment(
+                    name="Heart chamber", look="Cave-like muscular chamber",
+                    background_elements=["Pulsing cellular walls"], props=["Floating platelets"],
+                )],
+                scenes=[scene],
+            )
+            project = jobs.Project({
+                "id": project_id, "settings": {**jobs.DEFAULT_SETTINGS, "encoding_mode": "cpu"},
+                "plan": plan.model_dump(by_alias=True), "scene_state": {},
+            })
+            with patch.object(jobs, "STUDIO_ROOT", root):
+                with patch.object(jobs.audio, "suggest_acoustic_space",
+                                  wraps=audio.suggest_acoustic_space) as suggest_space:
+                    jobs.render_spec(project, scene, 0, "image", root / "scene.jpg", 4.0, [])
+        suggest_space.assert_called_once()
+        self.assertIn("Cave-like muscular chamber", suggest_space.call_args.args[0])
+
     def test_frequency_aware_ducking_reduces_presence_band_during_voice(self):
         sample_count = audio.SR
         time_axis = np.arange(sample_count, dtype=np.float32) / audio.SR

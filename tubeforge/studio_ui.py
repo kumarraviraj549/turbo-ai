@@ -1774,7 +1774,7 @@ def _scene_editor(p: jobs.Project, plan: planner.CinematicPlan, i: int, running:
                 ok = ["Title", "Subtitle", "Lower third", "Chapter"]
                 okind = k4.selectbox("Overlay type", ok, index=ok.index(sc.overlay_kind) if sc.overlay_kind in ok else 0)
                 acoustic_description = next(
-                    (f"{item.name} {item.description}" for item in plan.environments
+                    (f"{item.name} {item.visual_description()}" for item in plan.environments
                      if item.name.casefold() == environment.casefold()),
                     environment,
                 )
