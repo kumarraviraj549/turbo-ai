@@ -792,6 +792,10 @@ def apply_channel_library(p: "Project") -> bool:
 class Project:
     def __init__(self, data: Dict[str, Any]):
         self.data = data
+        if not isinstance(self.data.get("idea"), str):
+            plan = self.data.get("plan")
+            fallback_idea = plan.get("title", "") if isinstance(plan, dict) else ""
+            self.data["idea"] = str(fallback_idea or "")
         self.lock = threading.RLock()
         self._last_save = 0.0
 

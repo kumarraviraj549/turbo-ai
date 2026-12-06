@@ -76,6 +76,22 @@ PAUSE: 3s
             self.assertEqual(loaded.settings["production_mode"], "youtube_narrated")
             self.assertEqual(loaded.plan.scenes[0].continuity_mode, "jump_to")
 
+    def test_project_without_idea_uses_plan_title_as_safe_legacy_fallback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project_dir = root / "missing-idea"
+            project_dir.mkdir()
+            (project_dir / "project.json").write_text(json.dumps({
+                "id": "missing-idea", "settings": {},
+                "plan": {"title": "Recovered screenplay", "scenes": []},
+                "scene_state": {},
+            }), encoding="utf-8")
+            with patch.object(jobs, "STUDIO_ROOT", root):
+                project = jobs.load_project("missing-idea")
+                self.assertEqual(project.data["idea"], "Recovered screenplay")
+            with jobs._OPEN_LOCK:
+                jobs._OPEN.pop("missing-idea", None)
+
     def test_world_state_propagates_until_explicitly_cleared(self):
         plan = planner.CinematicPlan(scenes=[
             planner.Scene(id="one", world_state_tags=["jacket wet from rain", "holding silver key"]),

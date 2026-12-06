@@ -676,7 +676,7 @@ def page_create() -> None:
     with st.container(border=True):
         beginner_idea_key = f"tf_beginner_idea_{_pid() or 'new'}"
         if beginner_idea_key not in st.session_state:
-            st.session_state[beginner_idea_key] = p.data["idea"] if p else ""
+            st.session_state[beginner_idea_key] = p.data.get("idea", "") if p else ""
         beginner_topic = st.text_area(
             "What is your video about?",
             placeholder="For example: How the first cities changed human history",
@@ -751,7 +751,7 @@ def page_create() -> None:
     st.markdown("#### 1 · Your Idea & Story")
     idea_key = f"tf_idea_{_pid()}"
     if idea_key not in st.session_state:
-        st.session_state[idea_key] = p.data["idea"] if p else ""
+        st.session_state[idea_key] = p.data.get("idea", "") if p else ""
 
     st.caption("Quick inspiration: click any topic to instantly load it")
     cols_idea = st.columns(len(QUICK_IDEAS))
@@ -931,7 +931,7 @@ def page_create() -> None:
         return
 
     # If project already exists:
-    if idea.strip() and idea.strip() != p.data["idea"] and not running:
+    if idea.strip() and idea.strip() != p.data.get("idea", "") and not running:
         p.data["idea"] = idea.strip()
         p.save()
     imported_research = st.session_state.get(f"tf_imported_research_{p.id}", "")
