@@ -104,6 +104,22 @@ class Environment(BaseModel):
                 ).hexdigest()[:16] if name else uuid.uuid4().hex[:16]
         return values
 
+    @field_validator("background_elements", "props", "reference_images", "approved_scene_references",
+                     mode="before")
+    @classmethod
+    def _text_lists(cls, value):
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [value.strip()] if value.strip() else []
+        if isinstance(value, dict):
+            return [_s(value)]
+        try:
+            values = list(value)
+        except TypeError:
+            values = [value]
+        return [_s(item) for item in values if _s(item)]
+
     @field_validator("name", "look", "architecture", "layout", "palette", "weather", "time_of_day", "lighting",
                      mode="before")
     @classmethod

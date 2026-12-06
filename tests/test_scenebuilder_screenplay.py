@@ -13,6 +13,19 @@ from tubeforge import advanced_features, comfyui_bridge, filmmaking, jobs, plann
 
 
 class SceneBuilderScreenplayTests(unittest.TestCase):
+    def test_environment_list_descriptions_accept_scalar_model_output(self):
+        plan = planner.CinematicPlan.model_validate({
+            "environments": [{
+                "name": "Inside the heart",
+                "background_elements": "Silhouetted cellular tracts flexing rhythmically",
+                "props": "Floating platelets and nutrient debris",
+            }],
+        })
+        environment = plan.environments[0]
+        self.assertEqual(environment.background_elements, ["Silhouetted cellular tracts flexing rhythmically"])
+        self.assertEqual(environment.props, ["Floating platelets and nutrient debris"])
+        self.assertIn("Floating platelets", environment.visual_description())
+
     def test_fountain_beats_split_into_dialogue_coverage_with_pause_and_props(self):
         screenplay = """INT. HARBOR OFFICE - NIGHT
 Rain ticks against the window. A silver key rests beside a wet coat.
