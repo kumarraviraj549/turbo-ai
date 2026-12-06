@@ -197,6 +197,14 @@ class FreeCinemaPipelineTests(unittest.TestCase):
         self.assertFalse(status["applied"])
         self.assertIn("standard FFmpeg", status["warnings"][0])
 
+    def test_neural_finish_status_handles_unconfigured_optional_tools(self):
+        with patch.object(render, "detect_vulkan_tools", return_value={"rife": "", "realesrgan": ""}), \
+                patch.dict("os.environ", {"CODEFORMER_EXECUTABLE": "", "CODEFORMER_WEIGHTS": ""}):
+            status = render.neural_finish_status()
+        self.assertFalse(status["rife"]["available"])
+        self.assertFalse(status["realesrgan"]["available"])
+        self.assertFalse(status["codeformer"]["available"])
+
     def test_mmaudio_foley_payload_contains_scene_video_and_is_cached(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
